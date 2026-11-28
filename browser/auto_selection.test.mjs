@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { copyCurrentSheetRange } from './auto_selection.mjs';
+import { selectionColumns } from './selection_metadata.mjs';
 
 const html = `
   <button id="this-month" role="tab" aria-selected="true">本月</button>
@@ -74,6 +75,11 @@ test('验证工作表和区间后才发送复制，并对不可信状态停止',
     assert.deepEqual(result, { startRow: 2, endRow: 34, range: 'T2:W34', sequence: 721 });
     assert.deepEqual(await actions(), ['A1', 'end', 'T2:W34', 'copy']);
     assert.equal(await page.locator('#formula').inputValue(), 'A1');
+
+    await load();
+    const withSupplier = await copyCurrentSheetRange(page, { ...selectionColumns(), endRow: 3 });
+    assert.equal(withSupplier.range, 'K2:W3');
+    assert.deepEqual(await actions(), ['K2:W3', 'copy']);
 
     await load('aria-range');
     const aria = await copyCurrentSheetRange(page, { endRow: 3 });

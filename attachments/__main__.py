@@ -17,7 +17,7 @@ CLIPBOARD_MESSAGES = {
     'clipboard_range_mismatch': '收到的表格范围与自动选区不一致，请在网页手动复制选区后输入 c。',
     'clipboard_empty_selection': '自动复制的范围没有检测到文字或附件。',
     'invalid_cf_html': '读到的剪贴板表格片段不完整，请重新复制选区或导出 XLSX。',
-    'clipboard_no_table': '复制内容没有可读取的表格单元格，请重新选中 T 到 W 列的数据行或导出 XLSX。',
+    'clipboard_no_table': '复制内容没有可读取的表格单元格，请重新选中供应商与附件列的数据行或导出 XLSX。',
     'clipboard_invalid_span': '复制内容含无法识别的合并单元格，请缩小选区或导出 XLSX。',
     'clipboard_invalid_attachment': '复制内容的内嵌附件格式异常，请重新复制选区或导出 XLSX。',
     'clipboard_not_supported': '当前系统无法读取 Windows 表格剪贴板，请导出 XLSX。',
@@ -46,7 +46,7 @@ def report_summary(root, report, human=False):
         }, ensure_ascii=False))
         return
     if not records:
-        print('未识别到报账记录。请检查选区是否从 T 列开始并包含数据行。')
+        print('未识别到报账记录。请检查选区中的供应商和附件列与配置一致，并包含数据行。')
     else:
         print(f"已保存 {report['saved']} 个附件，{gaps}/{len(records)} 条记录有缺项。")
     if saved:
@@ -105,6 +105,7 @@ def main():
     p.add_argument('--expected-end-col')
     p.add_argument('--trim-trailing-empty', action='store_true')
     p.add_argument('--invoice-dir', help='已下载发票 PDF 所在文件夹，按表格中的唯一同名文件归类')
+    p.add_argument('--supplier-column', help='本次选区或工作簿中的供应商列，例如 K')
     p.add_argument('--human', action='store_true', help='显示便于阅读的结果和缺项说明')
     p.add_argument('--prepare', help='仅输出本地中间模型，供已登录浏览器 Fetch 使用')
     p.add_argument('--invoice-links', action='store_true', help='标记配置的发票列中可供在线处理的来源')
@@ -127,6 +128,8 @@ def main():
         print(clipboard_sequence())
         return 0
     config = json.loads(Path(args.config).read_text(encoding='utf-8-sig')) if args.config else {}
+    if args.supplier_column:
+        config['supplier_column'] = args.supplier_column
     if args.mode == 'xlsx': sheets = read_xlsx(args.input, config.get('sheet'))
     elif args.mode == 'snapshot': sheets = from_snapshot(json.loads(Path(args.input).read_text(encoding='utf-8')))
     else:

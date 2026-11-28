@@ -348,13 +348,10 @@ class ReceiptBrowser(OrderListBrowser):
         self.wait(completed, "未看到明确的签收成功提示。可能已受理，请人工核对单据状态，勿直接重试。")
 
 
-def choose_source(*, workbook=False):
+def choose_source():
     root = tk.Tk()
     root.withdraw()
     try:
-        if workbook:
-            return filedialog.askopenfilename(parent=root, title="选择含供应商列的原采购表",
-                initialdir=PROJECT / "outputs", filetypes=[("Excel 工作簿", "*.xlsx")])
         return filedialog.askdirectory(parent=root, title="选择包含 manifest.json 的分类批次文件夹",
                                        initialdir=PROJECT / "outputs", mustexist=True)
     finally:
@@ -420,11 +417,6 @@ def main(argv=None):
             return 0
         manifest, report = load_manifest(source)
         supplier_source = args.supplier_source
-        if args.execute and not supplier_source and not any(record_supplier(record) for record in report["records"]):
-            print("清单有商品尚未记录供应商，请选择含供应商名称列的原采购表。")
-            supplier_source = choose_source(workbook=True)
-            if not supplier_source:
-                return 0
         if supplier_source:
             try:
                 report, count = enrich_manifest(manifest, supplier_source)

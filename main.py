@@ -93,7 +93,7 @@ class TaskMenu:
 
         attachments = ttk.LabelFrame(body, text="腾讯文档附件", padding=(12, 6))
         attachments.grid(sticky="ew", pady=(10, 0))
-        self.add_task(attachments, ONLINE_TASK, "打开当月工作表，在任务窗口输入 a 自动选区、复制和分类。", self.online_sheet)
+        self.add_task(attachments, ONLINE_TASK, "输入 a 自动读取供应商和图片，新批次清单一起保存。", self.online_sheet)
         self.add_task(attachments, "本地 XLSX 附件分类", "选择已导出的 XLSX，提取并分类其中的附件。", self.local_xlsx)
 
         footer = ttk.Frame(body)

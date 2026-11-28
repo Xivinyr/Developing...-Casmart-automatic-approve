@@ -7,7 +7,7 @@ function failure(code) {
   return Object.assign(new Error(code), { code });
 }
 
-function columnNumber(column) {
+export function columnNumber(column) {
   if (typeof column !== 'string' || !/^[A-Z]{1,3}$/.test(column)) return 0;
   return [...column].reduce((total, char) => total * 26 + char.charCodeAt(0) - 64, 0);
 }
