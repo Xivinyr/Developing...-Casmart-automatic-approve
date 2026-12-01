@@ -1,16 +1,83 @@
 """使用合成表格与模拟读取，不接触 Windows 的真实剪贴板。"""
 import ctypes
+import base64
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, call, patch
 
 from attachments import clipboard
-from attachments.clipboard import ClipboardInputError, read_html, read_windows_html
+from attachments.clipboard import ClipboardInputError, read_html, read_manual_html, read_windows_html
+from attachments import __main__ as app
 
 
 TABLE = b'<table><tr><td>included</td></tr></table>'
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRAAAAABJRU5ErkJggg==")
 
 
 class ClipboardDiagnosticsTests(unittest.TestCase):
+    def test_manual_four_columns_keep_attachment_positions_and_invoice_markers(self):
+        raw = '<table><tr><td></td><td></td><td>合成商品.pdf</td><td></td></tr></table>'
+        sheets = read_manual_html(raw, config={"supplier_column": "K"})
+        self.assertEqual({col for row, col in sheets[0].cells}, {20, 21, 22, 23})
+        captured = app.snapshot(sheets, invoice_config={}, include_filenames=True)
+        self.assertEqual([cell["col"] for cell in captured[0]["cells"] if cell.get("invoice_link")], [22])
+
+    def test_manual_full_range_inherits_supplier_merge_without_moving_attachments(self):
+        middle = '<td></td>' * 8
+        raw = ('<table><tr><td rowspan="2">合成供应商</td>' + middle +
+               '<td></td><td></td><td>商品甲.pdf</td><td></td></tr><tr>' + middle +
+               '<td></td><td></td><td>商品乙.pdf</td><td></td></tr></table>')
+        sheet, = read_manual_html(raw, config={"supplier_column": "K"})
+        self.assertEqual(sheet.cell(3, 11).text, "合成供应商")
+        self.assertEqual(sheet.cell(3, 22).text, "商品乙.pdf")
+
+    def test_manual_incomplete_or_wrong_width_stops_with_specific_message(self):
+        for raw in ('<table><tr><td></td><td></td></tr></table>',
+                    '<table><tr><td></td><td></td><td></td><td></td></tr><tr><td></td></tr></table>'):
+            with self.subTest(raw=raw), self.assertRaises(ClipboardInputError):
+                read_manual_html(raw)
+
+    def test_actual_manual_cli_prepares_and_saves_images_from_four_columns(self):
+        image = '<td><img src="data:image/png;base64,' + base64.b64encode(PNG).decode() + '"></td>'
+        raw = ('<table><tr>' + image + image + '<td>合成商品.pdf</td>' + image + '</tr></table>').encode()
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            prepared = root / "prepared.json"
+            argv = ["attachments", "clipboard", "--manual-selection", "--supplier-column", "K",
+                    "--prepare", str(prepared), "--invoice-links", "--human"]
+            with patch.object(sys, "argv", argv), patch.object(app, "read_windows_html", return_value=raw), redirect_stdout(StringIO()):
+                app.main()
+            data = json.loads(prepared.read_text(encoding="utf-8"))
+            self.assertEqual({cell["col"] for cell in data[0]["cells"]}, {20, 21, 22, 23})
+            argv = ["attachments", "snapshot", str(prepared), "--output", str(root / "outputs"), "--supplier-column", "K"]
+            output = StringIO()
+            with patch.object(sys, "argv", argv), redirect_stdout(output):
+                self.assertEqual(app.main(), 2)  # 合成选区只提供发票文件名，三类图片应保存成功。
+            summary = json.loads(output.getvalue())
+            report = json.loads((Path(summary["output"]) / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["saved"], 3)
+            self.assertEqual(report["records"][0]["product"], "合成商品")
+
+    def test_unexpected_cli_error_reports_location_without_private_config(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            html, config = root / "input.html", root / "config.json"
+            html.write_bytes(TABLE)
+            config.write_text(json.dumps({"columns": [], "private": "private_test_value"}), encoding="utf-8")
+            result = subprocess.run([sys.executable, "-B", "-m", "attachments", "html", str(html),
+                                     "--config", str(config), "--output", str(root / "outputs")],
+                                    cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("AttributeError", result.stdout)
+            self.assertRegex(result.stdout, r"core\.py 第 \d+ 行")
+            self.assertNotIn("private_test_value", result.stdout + result.stderr)
+
     def test_retries_when_clipboard_is_busy_or_html_arrives_late(self):
         with patch.object(clipboard, '_read_windows_html_once', side_effect=[
             ClipboardInputError('clipboard_busy'),

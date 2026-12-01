@@ -59,6 +59,45 @@ test('缺供应商和只复制旧四列的选区会在下载前提示重新选�
   assert.throws(() => prepareSelectionMetadata(sheets, selectionColumns()), { code: 'clipboard_range_mismatch' });
 });
 
+test('手动附件四列保持 T 到 W 的坐标并可继续下载图片', () => {
+  const sheets = snapshot();
+  sheets[0].cells = sheets[0].cells.filter(cell => cell.col >= 20);
+  const result = prepareSelectionMetadata(sheets, selectionColumns(), 2, { allowAttachmentsOnly: true });
+  assert.deepEqual(result[0].cells.map(cell => cell.col), [20, 21, 22, 23]);
+  assert.equal(result[0].cells[0].assets.length, 1);
+});
+
+test('从其他工作目录启动手动流程也使用当前项目的 Python 模块', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'casmart-manual-batch-'));
+  try {
+    const image = '<td><img src="data:image/png;base64,' + png + '"></td>';
+    const input = path.join(folder, 'manual.html');
+    const prepared = path.join(folder, 'prepared.json');
+    const output = path.join(folder, 'outputs');
+    await writeFile(input, '<table><tr>' + image + image +
+      '<td><a href="data:application/pdf;base64,' + pdf + '">合成商品.pdf</a></td>' + image + '</tr></table>', 'utf8');
+    const prepareArgs = ['html', input, '--manual-selection', '--supplier-column', 'K', '--prepare', prepared];
+    const classifyArgs = ['snapshot', prepared, '--supplier-column', 'K', '--output', output];
+    const helper = new URL('./export_xlsx.mjs', import.meta.url).href;
+    const source = 'import { runAttachments } from ' + JSON.stringify(helper) + ';\n' +
+      'let code = await runAttachments(' + JSON.stringify(python) + ', ' + JSON.stringify(prepareArgs) + ');\n' +
+      'if (code === 0) code = await runAttachments(' + JSON.stringify(python) + ', ' + JSON.stringify(classifyArgs) + ');\n' +
+      'process.exitCode = code;\n';
+    const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], {
+      cwd: folder, encoding: 'utf8', env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const summary = JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1));
+    const manifest = JSON.parse(await readFile(path.join(summary.output, 'manifest.json'), 'utf8'));
+    assert.equal(manifest.saved, 4);
+    assert.equal(manifest.records[0].product, '合成商品');
+    assert.equal(manifest.records[0].supplier, undefined);
+  } finally {
+    assert.ok(path.resolve(folder).startsWith(path.resolve(tmpdir()) + path.sep + 'casmart-manual-batch-'));
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
 test('同一次新选区生成的图片和供应商直接写入新 manifest，支持供应商纵向合并', async () => {
   const folder = await mkdtemp(path.join(tmpdir(), 'casmart-new-supplier-batch-'));
   try {
@@ -76,7 +115,7 @@ test('同一次新选区生成的图片和供应商直接写入新 manifest，�
     const captured = path.join(folder, 'capture.json');
     const config = path.join(repo, 'config.example.json');
     await writeFile(input, '<table>' + rows.join('') + '</table>', 'utf8');
-    runAttachments(['html', input, '--start-row', '2', '--start-col', 'K',
+    runAttachments(['html', input, '--manual-selection', '--start-row', '2',
       '--config', config, '--supplier-column', 'K', '--prepare', prepared]);
     const sheets = prepareSelectionMetadata(JSON.parse(await readFile(prepared, 'utf8')), selectionColumns());
     await writeFile(captured, JSON.stringify(sheets), 'utf8');

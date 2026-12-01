@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { hydrateInvoiceLinks } from './invoice_links.mjs';
 
 const maxPdfBytes = 30 * 1024 * 1024;
+const project = fileURLToPath(new URL('../', import.meta.url));
 
 export async function saveInvoiceDownload(download, directory) {
   const name = download.suggestedFilename();
@@ -32,6 +34,7 @@ export async function saveInvoiceDownload(download, directory) {
 export function runAttachments(python, args) {
   return new Promise((resolve, reject) => {
     const child = spawn(python, ['-m', 'attachments', ...args], {
+      cwd: project,
       stdio: ['ignore', 'inherit', 'inherit'],
       env: { ...process.env, PYTHONUTF8: '1' },
     });

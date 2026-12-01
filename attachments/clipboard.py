@@ -4,7 +4,7 @@ import os
 import re
 import time
 from html.parser import HTMLParser
-from .core import Asset, Cell, Sheet
+from .core import DEFAULT, Asset, Cell, Sheet, column
 
 
 class ClipboardInputError(ValueError):
@@ -202,3 +202,19 @@ def read_html(raw, start_row=2, start_col=20, *, expected_end=None, trim_trailin
         sheet.merges = [(r1, c1, min(r2, last_data_row), c2) for r1, c1, r2, c2 in sheet.merges
                         if r1 <= last_data_row and (r1 < min(r2, last_data_row) or c1 != c2)]
     return [sheet]
+
+
+def read_manual_html(raw, start_row=2, config=None):
+    """手动复制支持附件四列，也支持同时复制供应商到附件的完整范围。"""
+    config = DEFAULT | (config or {})
+    attachment_cols = [column(label) for label in config["columns"]]
+    left, right = min(attachment_cols), max(attachment_cols)
+    supplier = column(config["supplier_column"] or "K")
+    ranges = [(left, right), (min(left, supplier), max(right, supplier))]
+    preview, = read_html(raw, start_row, 1)
+    width = max([col for _row, col in preview.cells] + [merge[3] for merge in preview.merges])
+    last_row = max([row for row, _col in preview.cells] + [merge[2] for merge in preview.merges])
+    for first_col, last_col in ranges:
+        if width == last_col - first_col + 1:
+            return read_html(raw, start_row, first_col, expected_end=(last_row, last_col))
+    raise ClipboardInputError("manual_range_mismatch")

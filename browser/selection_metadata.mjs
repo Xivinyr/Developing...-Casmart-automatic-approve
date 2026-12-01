@@ -22,11 +22,16 @@ export function selectionColumns(settings = {}, requestedStart = 'T') {
   };
 }
 
-export function prepareSelectionMetadata(sheets, range, startRow = 2) {
-  const left = columnNumber(range.startCol), right = columnNumber(range.endCol);
+export function prepareSelectionMetadata(sheets, range, startRow = 2, { allowAttachmentsOnly = false } = {}) {
+  const fullLeft = columnNumber(range.startCol), fullRight = columnNumber(range.endCol);
   const supplier = columnNumber(range.supplierColumn);
   const attachmentColumns = new Set(range.attachmentColumns);
   return sheets.map(sheet => {
+    const firstCol = Math.min(...sheet.cells.map(cell => cell.col));
+    const attachmentsOnly = allowAttachmentsOnly && firstCol === Math.min(...attachmentColumns)
+      && !sheet.cells.some(cell => cell.col === supplier);
+    const left = attachmentsOnly ? Math.min(...attachmentColumns) : fullLeft;
+    const right = attachmentsOnly ? Math.max(...attachmentColumns) : fullRight;
     const lastRow = Math.max(0, ...sheet.cells.map(cell => cell.row), ...sheet.merges.map(merge => merge[2]));
     const size = (lastRow - startRow + 1) * (right - left + 1);
     if (lastRow < startRow || size < 1 || size > 65536) throw failure('clipboard_range_mismatch');
@@ -60,7 +65,7 @@ export function prepareSelectionMetadata(sheets, range, startRow = 2) {
       for (let row = cell.row; row <= (merge?.[2] ?? cell.row); row++) productRows.add(row);
     }
     if (!productRows.size) throw failure('selection_has_no_attachments');
-    for (const row of productRows) {
+    for (const row of attachmentsOnly ? [] : productRows) {
       const merge = sheet.merges.find(([r1, c1, r2, c2]) => r1 <= row && row <= r2 && c1 <= supplier && supplier <= c2);
       const key = merge ? merge[0] + ':' + merge[1] : row + ':' + supplier;
       if (!cells.get(key)?.text.trim()) throw failure('supplier_missing');

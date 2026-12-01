@@ -1,31 +1,32 @@
 // 浏览器使用单独的附件任务配置；手动登录、导出和复制选区。
 import { createRequire } from 'node:module';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 import { processExport, runAttachments, saveInvoiceDownload } from './export_xlsx.mjs';
 import { hydrateVisibleSelectionInvoices } from './selection_invoices.mjs';
 import { downloadVisibleSelectionInvoices } from './selection_download.mjs';
-import { copyCurrentSheetRange } from './auto_selection.mjs';
+import { columnNumber } from './auto_selection.mjs';
 import { prepareSelectionMetadata, selectionColumns } from './selection_metadata.mjs';
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
 const launchArgs = process.argv.slice(2);
 const selectionOnly = launchArgs.includes('--selection-only');
-const [url, python = 'python', config, startCol = 'T', batchName = ''] = launchArgs.filter(arg => arg !== '--selection-only');
+const [url, python = 'python', configInput, startCol = 'T', batchName = ''] = launchArgs.filter(arg => arg !== '--selection-only');
+const config = configInput ? path.resolve(configInput) : undefined;
+const project = fileURLToPath(new URL('../', import.meta.url));
 let sheetUrl;
 try { sheetUrl = new URL(url); } catch { /* 下方统一提示地址无效。 */ }
 if (!sheetUrl || sheetUrl.origin !== 'https://docs.qq.com' || sheetUrl.username || sheetUrl.password) {
   console.error('请提供 https://docs.qq.com 的腾讯文档表格链接。');
   process.exit(2);
 }
-const local = path.resolve('.local');
+const local = path.join(project, '.local');
 // 批次名只决定 outputs 下的子目录；前缀与净化后的单段名称避免路径穿越。
 const batch = batchName.trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 40).replace(/^[. ]+|[. ]+$/g, '');
-const selectionOutput = batch ? path.join('outputs', '批次-' + batch) : 'outputs';
+const selectionOutput = batch ? path.join(project, 'outputs', '批次-' + batch) : path.join(project, 'outputs');
 const settings = config ? JSON.parse((await readFile(config,'utf8')).replace(/^\uFEFF/,'')) : {};
 let selection;
 try {
@@ -35,6 +36,9 @@ try {
   process.exit(2);
 }
 const selectionArgs = [...(config ? ['--config', config] : []), '--supplier-column', selection.supplierColumn];
+const attachmentLabels = Object.keys(settings.columns ?? { T: '', U: '', V: '', W: '' })
+  .sort((a, b) => columnNumber(a.toUpperCase()) - columnNumber(b.toUpperCase()));
+const attachmentRange = attachmentLabels[0] + ' 到 ' + attachmentLabels.at(-1);
 await mkdir(local,{recursive:true});
 const useEdge = process.platform === 'win32' && !existsSync(chromium.executablePath());
 const profile = path.join(local, useEdge ? 'edge-attachments-profile' : 'chromium-profile');
@@ -53,17 +57,8 @@ const downloads = new Set();
 const closing = new AbortController();
 const invoiceDir = path.join(local, 'invoice-downloads', crypto.randomUUID());
 const configArgs = config ? ['--config', config] : [];
-const maxAutoRows = 1000;
-const execFileAsync = promisify(execFile);
-const autoSelectionHints = {
-  sheet_unavailable: '请先在附件浏览器中打开当月工作表并确认已加载。',
-  sheet_changed: '选区期间工作表发生变化，请回到目标工作表后重试。',
-  name_box_unavailable: '当前网页没有可确认的单元格地址框。',
-  last_row_unverified: '无法确认工作表末行。若已知行号，可输入 a 加行号，例如 a 35。',
-  range_too_large: '自动选区超出 1000 行限制。',
-  range_unverified: '网页没有确认选中了预期范围。',
-  clipboard_guard_failed: '无法确认剪贴板可以接收本次复制。',
-  clipboard_range_mismatch: '复制范围缺少供应商或附件列，请复制 ' + selection.startCol + ' 到 ' + selection.endCol + ' 列后重试。',
+const selectionHints = {
+  clipboard_range_mismatch: '请手动复制完整的附件列，或 ' + selection.startCol + ' 到 ' + selection.endCol + ' 列后重试。',
   supplier_missing: '有商品缺少对应的供应商名称，请在原表补齐后重新复制。',
   selection_has_no_attachments: '选区中没有可分类的商品附件或发票文件名。',
 };
@@ -77,15 +72,6 @@ context.on('close', () => closing.abort());
 rl.on('close', () => closing.abort());
 context.on('page', bind);
 bind(page);
-
-async function clipboardSequence() {
-  const { stdout } = await execFileAsync(
-    python, ['-m', 'attachments', 'clipboard-sequence'], { encoding: 'utf8', timeout: 5000, windowsHide: true },
-  );
-  const sequence = stdout.trim();
-  if (!/^[1-9][0-9]{0,9}$/.test(sequence)) throw Error('clipboard_sequence_unavailable');
-  return sequence;
-}
 
 function bind(p) {
   p.on('download', d => {
@@ -124,16 +110,17 @@ function bind(p) {
 }
 try {
   await page.goto(sheetUrl.href, { waitUntil: 'domcontentloaded' });
+  console.log('附件任务目录：' + project);
   if (selectionOnly) {
-    console.log('请在网页打开要报账的工作表。输入 a 自动选择并复制 ' + selection.startCol + ' 到 ' +
-      selection.endCol + ' 列，包含供应商和附件；手动复制同一范围后可用 c。');
+    console.log('请手动选择 ' + attachmentRange + ' 附件列，按 Ctrl+C 后输入 c 提取图片。' +
+      '需要同时保存供应商时，选择 ' + selection.startCol + ' 到 ' + selection.endCol + ' 列。');
   } else {
     console.log('请在浏览器登录并完成验证。导出 XLSX 后会自动分类，并尝试下载表格保留的发票链接。' +
       '手动选区请复制 ' + selection.startCol + ' 到 ' + selection.endCol + ' 列。');
   }
   while (!closing.signal.aborted) {
     const prompt = selectionOnly
-      ? '自动选区 a；从已复制选区处理 c；补齐发票 p；退出 q：'
+      ? '手动复制后处理 c；补齐发票 p；退出 q：'
       : '复制表格选区后输入 c；下载发票后输入 p；退出输入 q：';
     const command = (await rl.question(prompt, { signal: closing.signal })).trim();
     if (command === 'q') break;
@@ -157,61 +144,28 @@ try {
       else exportNeedsReview = code !== 0;
       continue;
     }
-    const autoCommand = selectionOnly && /^a(?:\s+([1-9][0-9]{0,6}))?$/.exec(command);
-    if (command !== 'c' && !autoCommand) continue;
+    if (command !== 'c') continue;
     lastCapture = null;
     const prepared = path.join(local,'prepared.json');
     const prepareArgs = [...selectionArgs, ...(selectionOnly ? ['--invoice-links'] : [])];
     const startRow = settings.start_row ?? 2;
-    let autoRange;
-    const copyArgs = [];
-    if (autoCommand) {
-      try {
-        const endRow = autoCommand[1] ? Number(autoCommand[1]) : settings.end_row ?? undefined;
-        if (settings.end_row != null && endRow > settings.end_row) {
-          throw Error('unsupported_auto_range');
-        }
-        console.log('正在确认当前工作表的 ' + selection.startCol + ' 到 ' + selection.endCol + ' 列范围。');
-        autoRange = await copyCurrentSheetRange(page, {
-          startRow, endRow, startCol: selection.startCol, endCol: selection.endCol,
-          maxRows: maxAutoRows, beforeCopy: clipboardSequence,
-        });
-        if (!autoRange.sequence) throw Error('clipboard_sequence_unavailable');
-        console.log(`已在当前工作表选中并复制 ${autoRange.range}，正在核对剪贴板。`);
-        copyArgs.push('--after-sequence', autoRange.sequence,
-          '--expected-end-row', String(autoRange.endRow), '--expected-end-col', selection.endCol, '--trim-trailing-empty');
-      } catch (error) {
-        clipboardNeedsReview = true;
-        const hint = autoSelectionHints[error.code];
-        if (hint) console.log(hint);
-        console.log('已停止本次自动处理。可手动复制 ' + selection.startCol + ' 到 ' + selection.endCol + ' 列后输入 c。');
-        continue;
-      }
-    }
-    const preparedCode = await runAttachments(python, ['clipboard', '--start-row', String(startRow),
-      '--start-col', selection.startCol, '--prepare', prepared, '--human', ...prepareArgs, ...copyArgs]);
+    const preparedCode = await runAttachments(python, ['clipboard', '--manual-selection', '--start-row', String(startRow),
+      '--prepare', prepared, '--human', ...prepareArgs]);
     if (preparedCode !== 0) {
       clipboardNeedsReview = true;
       continue;
     }
     let sheets;
     try {
-      sheets = prepareSelectionMetadata(JSON.parse(await readFile(prepared,'utf8')), selection, startRow);
+      sheets = prepareSelectionMetadata(JSON.parse(await readFile(prepared,'utf8')), selection, startRow,
+        { allowAttachmentsOnly: true });
     } catch (error) {
       clipboardNeedsReview = true;
-      console.log(autoSelectionHints[error.code] || '无法核对本次商品和供应商的对应关系，请重新复制。');
+      console.log(selectionHints[error.code] || '无法核对本次选区，请重新复制。');
       continue;
     }
-    console.log('已读取本次商品对应的供应商。');
-    if (autoRange) {
-      const lastRow = sheets.flatMap(sheet => sheet.cells).reduce((last, cell) => Math.max(last, cell.row), 0);
-      if (lastRow < startRow) {
-        clipboardNeedsReview = true;
-        console.log('本次选区没有可处理的非空行。');
-        continue;
-      }
-      console.log(`选区中最后一个非空行是第 ${lastRow} 行，开始分类。`);
-    }
+    const hasSupplier = sheets.some(sheet => sheet.cells.some(cell => cell.col === columnNumber(selection.supplierColumn)));
+    console.log(hasSupplier ? '已读取供应商和附件选区。' : '已读取附件选区，开始提取图片。');
     if (selectionOnly) console.log('已触发自动检查，正在核对本次选区的发票链接和下载控件。');
     let failures = 0;
     for (const s of sheets) for (const c of s.cells) for (const a of c.assets) {

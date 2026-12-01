@@ -2,10 +2,11 @@ import argparse
 import base64
 from collections import Counter
 import json
+import traceback
 from pathlib import Path
 from .core import Asset, Cell, Sheet, classify, column, invoice_link_cells
 from .xlsx import read_xlsx
-from .clipboard import ClipboardInputError, clipboard_sequence, read_html, read_windows_html
+from .clipboard import ClipboardInputError, clipboard_sequence, read_html, read_manual_html, read_windows_html
 
 
 CLIPBOARD_MESSAGES = {
@@ -21,6 +22,7 @@ CLIPBOARD_MESSAGES = {
     'clipboard_invalid_span': '复制内容含无法识别的合并单元格，请缩小选区或导出 XLSX。',
     'clipboard_invalid_attachment': '复制内容的内嵌附件格式异常，请重新复制选区或导出 XLSX。',
     'clipboard_not_supported': '当前系统无法读取 Windows 表格剪贴板，请导出 XLSX。',
+    'manual_range_mismatch': '手动选区列数无法对应。请复制 T 到 W 附件列，或 K 到 W 供应商及附件列。',
 }
 
 REVIEW_HINTS = {
@@ -100,6 +102,7 @@ def main():
     p.add_argument('--output', default='outputs')
     p.add_argument('--start-row', type=int, default=2)
     p.add_argument('--start-col', default='T')
+    p.add_argument('--manual-selection', action='store_true', help='按手动复制的列数识别附件或供应商加附件范围')
     p.add_argument('--after-sequence', type=int)
     p.add_argument('--expected-end-row', type=int)
     p.add_argument('--expected-end-col')
@@ -110,6 +113,8 @@ def main():
     p.add_argument('--prepare', help='仅输出本地中间模型，供已登录浏览器 Fetch 使用')
     p.add_argument('--invoice-links', action='store_true', help='标记配置的发票列中可供在线处理的来源')
     args = p.parse_args()
+    if args.manual_selection and args.mode not in ('clipboard', 'html'):
+        p.error('--manual-selection 仅用于手动剪贴板或 HTML 选区')
     automatic_fields = (args.after_sequence, args.expected_end_row, args.expected_end_col)
     expected_end = None
     if args.trim_trailing_empty or any(value is not None for value in automatic_fields):
@@ -137,8 +142,11 @@ def main():
             raw = read_windows_html() if args.after_sequence is None else read_windows_html(args.after_sequence)
         else:
             raw = Path(args.input).read_bytes()
-        sheets = read_html(raw, args.start_row, column(args.start_col),
-                           expected_end=expected_end, trim_trailing_empty=args.trim_trailing_empty)
+        if args.manual_selection:
+            sheets = read_manual_html(raw, args.start_row, config)
+        else:
+            sheets = read_html(raw, args.start_row, column(args.start_col),
+                               expected_end=expected_end, trim_trailing_empty=args.trim_trailing_empty)
     if args.prepare:
         dest = Path(args.prepare)
         dest.parent.mkdir(parents=True,exist_ok=True)
@@ -162,5 +170,7 @@ if __name__ == '__main__':
         raise SystemExit(2)
     except Exception as exc:
         # 原始异常可能含有 URL / 文档内容，终端只给出类型。
-        print('提取失败：' + type(exc).__name__ + '；请检查输入格式、配置及文件权限。')
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        location = Path(frame.filename).name + ' 第 ' + str(frame.lineno) + ' 行'
+        print('提取失败：' + type(exc).__name__ + '（' + location + '）。请保留此提示以便核对。')
         raise SystemExit(2)

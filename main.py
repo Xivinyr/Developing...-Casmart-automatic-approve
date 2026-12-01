@@ -68,7 +68,7 @@ class TaskMenu:
         self.root = root
         self.process = None
         self.buttons = []
-        root.title("报账自动化系统")
+        root.title(f"报账自动化系统 · {PROJECT}")
         root.minsize(610, 450)
         root.columnconfigure(0, weight=1)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -93,7 +93,7 @@ class TaskMenu:
 
         attachments = ttk.LabelFrame(body, text="腾讯文档附件", padding=(12, 6))
         attachments.grid(sticky="ew", pady=(10, 0))
-        self.add_task(attachments, ONLINE_TASK, "输入 a 自动读取供应商和图片，新批次清单一起保存。", self.online_sheet)
+        self.add_task(attachments, ONLINE_TASK, "手动选取并复制表格，输入 c 提取图片及供应商。", self.online_sheet)
         self.add_task(attachments, "本地 XLSX 附件分类", "选择已导出的 XLSX，提取并分类其中的附件。", self.local_xlsx)
 
         footer = ttk.Frame(body)
@@ -188,7 +188,7 @@ class TaskMenu:
     def start(self, args, label, *, console=False, attachment=False, env=None):
         if self.process is not None:
             return
-        # 联网模式需要保留可输入 a/c/p/q 的终端；离线分类在后台执行。
+        # 联网模式需要保留可输入 c/p/q 的终端；离线分类在后台执行。
         flags = getattr(subprocess, "CREATE_NEW_CONSOLE" if console else "CREATE_NO_WINDOW", 0)
         streams = {} if console else {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
         try:
