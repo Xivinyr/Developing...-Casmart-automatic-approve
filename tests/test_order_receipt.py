@@ -147,6 +147,32 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(ReceiptStopped, "分类不明确"):
             receipt.upload_groups(slots, self.plan.files)
 
+    def test_image_area_limits_and_types_are_checked_before_upload(self):
+        slot=dict(category="验货照片",accept="image/png,image/jpeg",multiple=True,targetOK=True,
+                  max_files=30,max_bytes=10*1024*1024)
+        with self.assertRaisesRegex(ReceiptStopped,"文件类型"):
+            receipt.upload_groups([slot],self.plan.files)  # 合成清单含 PDF，图片区域不能接收。
+        images=tuple(file for file in self.plan.files if file.category!="发票")
+        self.assertEqual(receipt.upload_groups([slot],images)[0][1],images)
+        with self.assertRaisesRegex(ReceiptStopped,"最多接收"):
+            receipt.upload_groups([dict(slot,max_files=1)],images)
+        with self.assertRaisesRegex(ReceiptStopped,"10 MB"):
+            receipt.upload_groups([dict(slot,max_bytes=1)],images)
+
+    def test_layout_preflight_happens_before_asking_upload_confirmation(self):
+        browser=Mock()
+        browser.first_entry.return_value=web_row(SUPPLIER)
+        browser.inspect_supplier.return_value=SUPPLIER
+        for record in self.report["records"]:
+            record["supplier"]=SUPPLIER
+        browser.preflight_upload.side_effect=ReceiptStopped("上传控件不匹配")
+        consent=Mock(return_value=True)
+        with redirect_stdout(StringIO()),self.assertRaisesRegex(ReceiptStopped,"上传控件"):
+            receipt.run_receipt(browser,self.path,self.report,confirm_action=consent)
+        consent.assert_not_called()
+        browser.upload.assert_not_called()
+        browser.finish.assert_not_called()
+
     def test_form_reads_supplier_without_product_table(self):
         for text in (f"签收\n供应商：{SUPPLIER}\n上传附件", f"供应商名称\n{SUPPLIER}"):
             self.assertEqual(receipt.form_supplier(dict(suppliers=[], text=text)), SUPPLIER)

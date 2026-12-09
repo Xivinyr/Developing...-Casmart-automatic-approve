@@ -18,6 +18,7 @@ import songshen as shared
 from order_list import (MAX_SCAN_PAGES, LOADING, PAGERS, READ_SCOPE, Order, Page, OrderListBrowser,
                         OrderListStopped, PROJECT, SUPPLIER_HEADERS, product_key)
 from attachments.suppliers import enrich_manifest
+from receipt_uploads import READ_CASMART_IMAGE_FORM, image_gallery, image_receipts_match
 from receipt_materials import (REQUIRED, ReceiptStopped, accepts_file, build_plan, build_supplier_plan,
                               catalog, load_manifest, record_supplier)
 
@@ -127,6 +128,10 @@ def upload_groups(slots, files):
             raise ReceiptStopped("该上传区不能一次接收对应分类的多个文件。")
         if any(not accepts_file(slot["accept"], file) for file in group):
             raise ReceiptStopped("网页上传区不接受清单中的文件类型，请核对 PDF 或图片要求。")
+        if slot.get("max_files") is not None and len(group) > slot["max_files"]:
+            raise ReceiptStopped(f"网页图片区最多接收 {slot['max_files']} 张，本次有 {len(group)} 张。")
+        if slot.get("max_bytes") is not None and any(file.size > slot["max_bytes"] for file in group):
+            raise ReceiptStopped("网页验货照片要求每张不超过 10 MB，请先处理过大的图片。")
     return groups
 
 
@@ -145,6 +150,7 @@ class ReceiptBrowser(OrderListBrowser):
     def __init__(self, driver, product_column=None, timeout=shared.WAIT_TIME, *, supplier_column=None, supplier_names=()):
         super().__init__(driver, product_column, timeout, supplier_column=supplier_column)
         self.open_url = None
+        self.image_uploads = []
         self.supplier_names = tuple(supplier_names)
 
     def read_page_once(self):
@@ -246,8 +252,9 @@ class ReceiptBrowser(OrderListBrowser):
         for path in self.contexts():
             # 完整页面只有在行按钮引起页面跳转后才允许作为签收区域。
             full_page = self.driver.execute_script("return location.href") != self.open_url
-            for form in self.driver.execute_script(READ_RECEIPT_FORM, FINAL_LABELS, full_page,
-                                                   sorted(suppliers)):
+            native = self.driver.execute_script(READ_CASMART_IMAGE_FORM, FINAL_LABELS, full_page)
+            found = native or self.driver.execute_script(READ_RECEIPT_FORM, FINAL_LABELS, full_page, sorted(suppliers))
+            for form in found:
                 forms.append((path, form))
         if len(forms) > 1:
             raise ReceiptStopped("页面上有多个可能的签收表单，无法唯一定位。")
@@ -299,7 +306,8 @@ class ReceiptBrowser(OrderListBrowser):
     def checked_form(self, plan):
         return self.read_form(plan.supplier)
 
-    def upload(self, plan):
+    def preflight_upload(self, plan):
+        """先核对真实上传区，再询问用户是否上传；上传前还会重复核对。"""
         _path, form = self.wait(lambda: self.checked_form(plan), "无法再次核对该供应商的签收表单。")
         if form["files"] or any(slot["selected"] for slot in form["inputs"]):
             raise ReceiptStopped("签收表单已经有附件，请先在网页核对，避免重复上传。")
@@ -309,6 +317,12 @@ class ReceiptBrowser(OrderListBrowser):
         for product in plan.products:
             for file in product.files:
                 file.verify()
+        return form, groups
+
+    def upload(self, plan):
+        form, groups = self.preflight_upload(plan)
+        if form.get("layout") == "casmart-inspection-images":
+            return self.upload_images(plan)
         sent = ()
         for index, (original, files) in enumerate(groups):
             # 上传一组后页面可能重绘，下一组重新核对商品及控件。
@@ -329,20 +343,71 @@ class ReceiptBrowser(OrderListBrowser):
             self.wait(lambda: self.verified_upload(plan, sent),
                 "未能逐个确认附件上传成功，请检查网页。程序尚未点击最终签收。", timeout=UPLOAD_WAIT)
 
+    def upload_images(self, plan):
+        """真实网页的图库不保留文件名，逐张上传并等待唯一的新成功图片。"""
+        self.image_uploads = []
+        for number, file in enumerate(plan.files, 1):
+            state = self.checked_form(plan)
+            if not state or state[1].get("layout") != "casmart-inspection-images":
+                raise ReceiptStopped("验货图片区在上传期间发生变化。")
+            path, form = state
+            if not image_receipts_match(form["files"], self.image_uploads):
+                raise ReceiptStopped("验货图片区在上传期间出现额外或被替换的图片。")
+            slot = upload_groups(form["inputs"], plan.files)[0][0]
+            if not slot["input"].is_enabled():
+                raise ReceiptStopped("验货图片上传控件不可用。")
+            # 清除本程序上一次已确认的本地文件选择，不影响已上传的图库图片。
+            if slot["selected"] and not self.driver.execute_script(
+                    "arguments[0].value='';return arguments[0].files.length===0", slot["input"]):
+                raise ReceiptStopped("无法清除上一次已确认的本地文件选择。")
+            file.verify()
+            old_messages = self.messages()
+            self.enter(path)
+            slot["input"].send_keys(str(file.path))
+
+            def received():
+                messages = self.messages()
+                new_messages = [value for key, value in messages.items() if old_messages.get(key) != value]
+                if any("上传失败" in value or "上传文件失败" in value for value in new_messages):
+                    raise ReceiptStopped("网页报告验货照片上传失败，请检查当前图片。")
+                current = self.checked_form(plan)
+                if not current or current[1].get("layout") != "casmart-inspection-images":
+                    raise ReceiptStopped("上传后无法核对验货图片区。")
+                rows = image_gallery(current[1]["files"])
+                known = {key: source for _name, key, source in self.image_uploads}
+                if any(rows.get(key) != source for key, source in known.items()) or len(rows) > len(known) + 1:
+                    raise ReceiptStopped("验货图库出现额外图片或已确认图片发生变化。")
+                added = [(key, source) for key, source in rows.items() if key not in known]
+                return added[0] if len(added) == 1 else False
+
+            key, source = self.wait(received, "未确认当前图片上传成功；尚未点击最终签收，请核对网页。", timeout=UPLOAD_WAIT)
+            self.image_uploads.append((file.path.name, key, source))
+            print(f"已确认图片 {number}/{len(plan.files)}：{file.path.name}", flush=True)
+
     def verified_upload(self, plan, names=None):
         state = self.checked_form(plan)
         if state is None:
             return False
         _path, form = state
-        return state if uploads_complete(form["files"], plan.names if names is None else names) else False
+        expected = plan.names if names is None else names
+        if form.get("layout") == "casmart-inspection-images":
+            return state if tuple(item[0] for item in self.image_uploads) == tuple(expected) and image_receipts_match(
+                form["files"], self.image_uploads) else False
+        return state if uploads_complete(form["files"], expected) else False
 
     def messages(self):
         self.guard_receipt()
         found = {}
         for _path in self.contexts():
             for element in shared.find_visible_elements(self.driver, By.CSS_SELECTOR,
-                    ".el-message,.el-notification,.ant-message-notice,[role='status'],[role='alert']"):
-                found[element.id] = shared.compact_text(element.text).strip("！!。")
+                    ".el-message,.el-notification,.ant-message-notice,[role='status'],[role='alert'],"
+                    ".layui-layer-content,.layer-content-message,.layui-layer-title"):
+                value = shared.compact_text(element.text).strip("！!。")
+                # 保存网页使用 successMsg 的笑脸图标回报“操作成功”，失败图标不能作为成功。
+                if value == "操作成功" and not self.driver.execute_script(
+                        "return !!arguments[0].closest('.layui-layer')?.querySelector('.layui-layer-ico1,.layui-layer-ico6')", element):
+                    continue
+                found[element.id] = value
         return found
 
     def finish(self, plan):
@@ -351,6 +416,9 @@ class ReceiptBrowser(OrderListBrowser):
         if not state:
             raise ReceiptStopped("最终确认前附件或表单已变化，请人工核对。")
         _path, form = state
+        success_labels = {"签收成功", "签收完成"}
+        if form.get("layout") == "casmart-inspection-images":
+            success_labels.add("操作成功")
         submit = form["buttons"][0]
         if not submit.is_enabled() or shared.is_disabled(submit):
             raise ReceiptStopped("最终签收按钮当前不可用，请检查页面。")
@@ -362,7 +430,9 @@ class ReceiptBrowser(OrderListBrowser):
             new = [text for key, text in messages.items() if old_messages.get(key) != text]
             if any("签收失败" in text or "签收未完成" in text for text in new):
                 raise ReceiptStopped("网页报告签收失败，请人工检查。")
-            return any(text in {"签收成功", "签收完成"} for text in new)
+            if any("审批流类型选择" in text for text in new):
+                raise ReceiptStopped("网页要求选择审批流，请在当前页面完成选择；程序不会重复点击签收。")
+            return any(text in success_labels for text in new)
 
         self.wait(completed, "未看到明确的签收成功提示。可能已受理，请人工核对单据状态，勿直接重试。")
 
@@ -405,7 +475,8 @@ def run_receipt(browser, manifest, report, *, confirm_action=confirm):
     warnings = plan.products[0].warnings
     if warnings:
         print(f"分类批次有 {warnings} 条格式警告，请查阅原清单。")
-    print(f"本次上传 {len(plan.files)} 个文件，同一签收单的同类同内容文件合并上传。")
+    browser.preflight_upload(plan)
+    print(f"本次上传 {len(plan.files)} 个文件，网页上传控件已核对；同类同内容文件合并上传。")
     if not confirm_action("上传", plan.supplier):
         print("已取消上传。")
         return
