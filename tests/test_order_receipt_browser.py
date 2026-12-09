@@ -299,20 +299,20 @@ class ReceiptBrowserTests(unittest.TestCase):
         with redirect_stdout(StringIO()), patch.object(
                 browser, "table_rows", side_effect=AssertionError("无需解析合并行的商品列")):
             self.execute(browser, consent=lambda *_: False)
-        self.assertEqual(self.events(), [["open", SUPPLIER]])
+        self.assertEqual([event[0] for event in self.events()], ["open", "upload"])
 
     def test_initial_scope_can_finish_async_filter_controls_and_defaults(self):
         for mode in ("async-filter-bootstrap", "async-filter-default"):
             with self.subTest(mode=mode), redirect_stdout(StringIO()):
                 browser = self.start(mode)
                 self.execute(browser, consent=lambda *_: False)
-                self.assertEqual(self.events(), [["open", SUPPLIER]])
+                self.assertEqual([event[0] for event in self.events()], ["open", "upload"])
 
     def test_initially_blank_page_can_load_receipt_iframe(self):
         browser = self.start("async-receipt-frame")
         with redirect_stdout(StringIO()):
             self.execute(browser, consent=lambda *_: False)
-        self.assertEqual(self.events(), [["open", SUPPLIER]])
+        self.assertEqual([event[0] for event in self.events()], ["open", "upload"])
 
     def test_changed_filter_after_entry_is_ready_stops_before_click(self):
         browser = self.start("async-filter-bootstrap")
@@ -344,7 +344,7 @@ class ReceiptBrowserTests(unittest.TestCase):
                     self.execute(browser)
                 self.assertEqual(self.events(), [["open", SUPPLIER]])
 
-    def test_supplier_changed_after_confirmation_is_never_uploaded(self):
+    def test_supplier_changed_at_final_confirmation_is_not_signed(self):
         browser = self.start("single")
 
         def consent(*_args):
@@ -353,7 +353,7 @@ class ReceiptBrowserTests(unittest.TestCase):
 
         with redirect_stdout(StringIO()), self.assertRaisesRegex(ReceiptStopped, "供应商.*变化"):
             self.execute(browser, consent=consent)
-        self.assertEqual(self.events(), [["open", SUPPLIER]])
+        self.assertEqual([event[0] for event in self.events()], ["open", "upload"])
 
     def test_late_button_is_waited_for_before_exiting(self):
         with redirect_stdout(StringIO()):
@@ -373,7 +373,7 @@ class ReceiptBrowserTests(unittest.TestCase):
         with redirect_stdout(StringIO()):
             with self.assertRaisesRegex(ReceiptStopped, "上传失败"):
                 self.execute(browser, consent=consent)
-        consent.assert_called_once_with("上传", SUPPLIER)
+        consent.assert_not_called()
         self.assertEqual([event[0] for event in self.events()], ["open", "upload"])
 
     def test_ambiguous_completion_causes_no_retry(self):

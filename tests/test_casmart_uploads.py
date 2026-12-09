@@ -55,17 +55,42 @@ input.onchange=()=> {
 document.querySelector('#btnSave').onclick=()=>{
     events.push(['finish']);
     const m=document.createElement('div');m.className='layui-layer layui-layer-msg';
-    m.innerHTML=arguments[0] === 'workflow'
-        ? '<div class="layui-layer-title">审批流类型选择</div>'
-        : '<div class="layui-layer-content"><i class="layui-layer-ico layui-layer-ico6"></i>操作成功</div>';
+    const mode=arguments[0];
+    if (String(mode).startsWith('workflow')) {
+        m.className='layui-layer layui-layer-page';
+        m.innerHTML='<div class="layui-layer-title">审批流类型选择</div>'
+            + '<div class="layui-layer-content"><form id="workflowForm" class="layui-form">'
+            + '<div class="layui-form-item"><div class="layui-input-block">'
+            + '<input style="display:none" type="radio" name="flowId" value="synthetic-flow" title="线下采购验货审批" checked>'
+            + '<span>线下采购验货审批</span></div></div></form></div>'
+            + '<div class="layui-layer-btn"><a class="layui-layer-btn0">取消</a><a class="layui-layer-btn1">确定</a></div>';
+        const form=m.querySelector('form');
+        if(mode==='workflow-multiple') form.insertAdjacentHTML('beforeend',
+            '<input type="radio" name="flowId" value="other-flow" title="另一个流程">');
+        if(mode==='workflow-unselected') form.querySelector('input').checked=false;
+        if(mode==='workflow-extra') form.insertAdjacentHTML('beforeend',
+            '<div class="layui-form-item"><button type="button" class="upload-attachment">上传附件</button></div>');
+        m.querySelector('.layui-layer-btn1').onclick=()=>{
+            events.push(['workflow-confirm']);
+            m.remove();
+            if(mode==='workflow-lost')return;
+            const result=document.createElement('div');result.className='layui-layer layui-layer-msg';
+            result.innerHTML=mode==='workflow-error'
+                ? '<div class="layui-layer-content"><i class="layui-layer-ico layui-layer-ico5"></i>流程提交失败</div>'
+                : '<div class="layui-layer-content"><i class="layui-layer-ico layui-layer-ico6"></i>保存成功</div>';
+            document.body.append(result);
+        };
+    } else {
+        m.innerHTML='<div class="layui-layer-content"><i class="layui-layer-ico layui-layer-ico6"></i>操作成功</div>';
+    }
     document.body.append(m);
 };
 """
 
 
-def image_plan(directory, supplier=SUPPLIER):
+def image_plan(directory, supplier=SUPPLIER, count=3):
     cells={(1,5):Cell("供应商名称")}
-    for row,name in enumerate(("合成商品甲","合成商品乙","合成商品丙"),2):
+    for row,name in enumerate(("合成商品甲","合成商品乙","合成商品丙")[:count],2):
         cells[row,5]=Cell(supplier)
         for col in (20,21,22,23):
             cells[row,col]=Cell(name+".png" if col==22 else "",
@@ -136,13 +161,53 @@ class CasmartImageUploadTests(unittest.TestCase):
             browser.upload(self.plan)
         self.assertEqual(len(self.driver.execute_script("return events")),1)
 
-    def test_workflow_choice_is_reported_without_second_final_click(self):
+    def test_unique_checked_workflow_is_confirmed_once_after_final_click(self):
         browser=self.start("workflow")
         with redirect_stdout(StringIO()):
             browser.upload(self.plan)
-            with self.assertRaisesRegex(ReceiptStopped,"选择审批流"):
+            self.assertIs(browser.finish(self.plan),True)
+        events=self.driver.execute_script("return events")
+        self.assertEqual(sum(event[0]=="finish" for event in events),1)
+        self.assertEqual(sum(event[0]=="workflow-confirm" for event in events),1)
+        self.assertEqual(sum(event[0]=="image-upload" for event in events),12)
+
+    def small_plan(self):
+        temp=TemporaryDirectory();self.addCleanup(temp.cleanup)
+        self.plan=image_plan(temp.name,count=1)
+
+    def test_ambiguous_or_additional_workflow_fields_do_not_auto_submit(self):
+        self.small_plan()
+        for mode,reason in (("workflow-multiple","多个审批流"),("workflow-unselected","尚未选择"),("workflow-extra","附件或合同")):
+            with self.subTest(mode=mode):
+                browser=self.start(mode)
+                with redirect_stdout(StringIO()):
+                    browser.upload(self.plan)
+                    with self.assertRaisesRegex(ReceiptStopped,reason):
+                        browser.finish(self.plan)
+                events=self.driver.execute_script("return events")
+                self.assertEqual(sum(event[0]=="finish" for event in events),1)
+                self.assertFalse(any(event[0]=="workflow-confirm" for event in events))
+
+    def test_missing_workflow_response_does_not_repeat_final_or_confirmation(self):
+        self.small_plan()
+        browser=self.start("workflow-lost")
+        with redirect_stdout(StringIO()):
+            browser.upload(self.plan)
+            with self.assertRaisesRegex(ReceiptStopped,"未看到明确"):
                 browser.finish(self.plan)
-        self.assertEqual(sum(event[0]=="finish" for event in self.driver.execute_script("return events")),1)
+        events=self.driver.execute_script("return events")
+        self.assertEqual(sum(event[0]=="finish" for event in events),1)
+        self.assertEqual(sum(event[0]=="workflow-confirm" for event in events),1)
+
+    def test_workflow_failure_icon_stops_without_retry(self):
+        self.small_plan()
+        browser=self.start("workflow-error")
+        with redirect_stdout(StringIO()):
+            browser.upload(self.plan)
+            with self.assertRaisesRegex(ReceiptStopped,"审批流确认失败"):
+                browser.finish(self.plan)
+        events=self.driver.execute_script("return events")
+        self.assertEqual(sum(event[0]=="workflow-confirm" for event in events),1)
 
     @unittest.skipUnless(os.environ.get("CASMART_SAVED_RECEIPT_HTML"),"需提供用户保存网页路径，只在本机回放")
     def test_actual_saved_html_detects_image_control_and_preflights(self):

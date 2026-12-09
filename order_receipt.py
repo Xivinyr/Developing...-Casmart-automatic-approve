@@ -19,6 +19,7 @@ from order_list import (MAX_SCAN_PAGES, LOADING, PAGERS, READ_SCOPE, Order, Page
                         OrderListStopped, PROJECT, SUPPLIER_HEADERS, product_key)
 from attachments.suppliers import enrich_manifest
 from receipt_uploads import READ_CASMART_IMAGE_FORM, image_gallery, image_receipts_match
+from receipt_workflow import READ_WORKFLOW
 from receipt_materials import (REQUIRED, ReceiptStopped, accepts_file, build_plan, build_supplier_plan,
                               catalog, load_manifest, record_supplier)
 
@@ -151,6 +152,7 @@ class ReceiptBrowser(OrderListBrowser):
         super().__init__(driver, product_column, timeout, supplier_column=supplier_column)
         self.open_url = None
         self.image_uploads = []
+        self.failed_messages = set()
         self.supplier_names = tuple(supplier_names)
 
     def read_page_once(self):
@@ -398,17 +400,59 @@ class ReceiptBrowser(OrderListBrowser):
     def messages(self):
         self.guard_receipt()
         found = {}
+        self.failed_messages = set()
         for _path in self.contexts():
             for element in shared.find_visible_elements(self.driver, By.CSS_SELECTOR,
                     ".el-message,.el-notification,.ant-message-notice,[role='status'],[role='alert'],"
                     ".layui-layer-content,.layer-content-message,.layui-layer-title"):
                 value = shared.compact_text(element.text).strip("！!。")
                 # 保存网页使用 successMsg 的笑脸图标回报“操作成功”，失败图标不能作为成功。
-                if value == "操作成功" and not self.driver.execute_script(
+                if value in {"操作成功", "保存成功"} and not self.driver.execute_script(
                         "return !!arguments[0].closest('.layui-layer')?.querySelector('.layui-layer-ico1,.layui-layer-ico6')", element):
                     continue
                 found[element.id] = value
+                if self.driver.execute_script(
+                        "return !!arguments[0].closest('.layui-layer')?.querySelector('.layui-layer-ico2,.layui-layer-ico5')", element):
+                    self.failed_messages.add(element.id)
         return found
+
+    def workflow_confirmation(self):
+        """等待唯一的原生审批流弹窗稳定，保留多选流程或额外材料由本人处理。"""
+        previous = None
+
+        def stable():
+            nonlocal previous
+            self.guard_receipt()
+            panels = []
+            for path in self.contexts():
+                panels.extend((path, panel) for panel in self.driver.execute_script(READ_WORKFLOW))
+            if len(panels) > 1:
+                raise ReceiptStopped("存在多个审批流确认弹窗，请在当前网页核对。")
+            if not panels or not panels[0][1].get("ready") and not panels[0][1].get("blocked"):
+                previous = None
+                return False
+            path, panel = panels[0]
+            reasons = {
+                "multiple": "有多个审批流可选，请在当前网页选择并确定。",
+                "unselected": "审批流尚未选择，请在当前网页选择并确定。",
+                "extra": "该审批流还要求附件或合同等信息，请在当前网页补齐后确定。",
+            }
+            if panel.get("blocked"):
+                raise ReceiptStopped(reasons[panel["blocked"]])
+            blockers = self.modals()
+            if len(blockers) != 1 or blockers[0][0] != path or blockers[0][1].id != panel["root"].id:
+                raise ReceiptStopped("审批流弹窗旁还有其他活动窗口，请在当前网页核对。")
+            self.enter(path)
+            button = panel["button"]
+            if not button.is_enabled() or shared.is_disabled(button):
+                previous = None
+                return False
+            key = (path, panel["root"].id, button.id, panel["flow_id"], panel["name"])
+            ready = key == previous
+            previous = key
+            return (path, panel) if ready else False
+
+        return self.wait(stable, "审批流确认弹窗未稳定，请在当前网页完成最后确认。")
 
     def finish(self, plan):
         old_messages = self.messages()
@@ -424,17 +468,36 @@ class ReceiptBrowser(OrderListBrowser):
             raise ReceiptStopped("最终签收按钮当前不可用，请检查页面。")
         print("正在点击最终签收，等待页面给出具体结果……", flush=True)
         self.click_once(submit)
+        workflow_sent = False
+        receipt_url = self.driver.current_url
 
         def completed():
+            nonlocal workflow_sent, old_messages
             messages = self.messages()
-            new = [text for key, text in messages.items() if old_messages.get(key) != text]
+            changed = {key for key, text in messages.items() if old_messages.get(key) != text}
+            new = [messages[key] for key in changed]
+            if self.failed_messages.intersection(changed):
+                raise ReceiptStopped("网页报告签收或审批流确认失败，请查看当前网页提示；程序不会重复提交。")
             if any("签收失败" in text or "签收未完成" in text for text in new):
                 raise ReceiptStopped("网页报告签收失败，请人工检查。")
-            if any("审批流类型选择" in text for text in new):
-                raise ReceiptStopped("网页要求选择审批流，请在当前页面完成选择；程序不会重复点击签收。")
+            if not workflow_sent and any("审批流类型选择" in text for text in new):
+                if form.get("layout") != "casmart-inspection-images":
+                    raise ReceiptStopped("网页出现审批流选择，请在当前页面完成最后确认。")
+                if self.driver.current_url != receipt_url:
+                    raise ReceiptStopped("签收页面在审批流确认前发生变化，请在当前网页核对。")
+                path, panel = self.workflow_confirmation()
+                old_messages = self.messages()
+                self.enter(path)
+                # 只点一次原生“确定”；即使回执丢失，也不重点击签收或审批流确定。
+                workflow_sent = True
+                success_labels.update({"保存成功", "签收并送审成功"})
+                print("继续确认审批流：" + panel["name"], flush=True)
+                self.click_once(panel["button"])
+                return False
             return any(text in success_labels for text in new)
 
         self.wait(completed, "未看到明确的签收成功提示。可能已受理，请人工核对单据状态，勿直接重试。")
+        return workflow_sent
 
 
 def choose_source():
@@ -476,17 +539,17 @@ def run_receipt(browser, manifest, report, *, confirm_action=confirm):
     if warnings:
         print(f"分类批次有 {warnings} 条格式警告，请查阅原清单。")
     browser.preflight_upload(plan)
-    print(f"本次上传 {len(plan.files)} 个文件，网页上传控件已核对；同类同内容文件合并上传。")
-    if not confirm_action("上传", plan.supplier):
-        print("已取消上传。")
-        return
+    print(f"本次上传 {len(plan.files)} 个文件，网页上传控件已核对；现在开始上传，同类同内容文件合并上传。")
     browser.upload(plan)
     print(f"页面已确认 {len(plan.files)} 个文件都上传成功。请在浏览器核对附件后确认签收。")
     if not confirm_action("签收", plan.supplier):
         print("最终签收已取消。附件可能已暂存，请在网页核对。")
         return
-    browser.finish(plan)
-    print(f"供应商「{plan.supplier}」签收成功，已看到明确的网页提示。")
+    workflow = browser.finish(plan)
+    if workflow is True:
+        print(f"供应商「{plan.supplier}」签收及审批流已提交，已看到网页成功提示。")
+    else:
+        print(f"供应商「{plan.supplier}」签收成功，已看到明确的网页提示。")
 
 
 def main(argv=None):
@@ -497,7 +560,7 @@ def main(argv=None):
     parser.add_argument("--product-column", help=argparse.SUPPRESS)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-list", action="store_true", help="登录，只读预览可用签收按钮")
-    mode.add_argument("--execute", action="store_true", help="打开签收页并匹配供应商附件，确认后上传及签收")
+    mode.add_argument("--execute", action="store_true", help="匹配并上传供应商附件，仅在最终签收前确认")
     parser.add_argument("--via-casmart", action="store_true", help="从商城入口登录")
     parser.add_argument("--wait-on-exit", action="store_true", help="保留任务窗口，回车关闭")
     args = parser.parse_args(argv)

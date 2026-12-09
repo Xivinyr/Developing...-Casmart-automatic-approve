@@ -159,7 +159,7 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(ReceiptStopped,"10 MB"):
             receipt.upload_groups([dict(slot,max_bytes=1)],images)
 
-    def test_layout_preflight_happens_before_asking_upload_confirmation(self):
+    def test_layout_preflight_failure_stops_before_upload_or_confirmation(self):
         browser=Mock()
         browser.first_entry.return_value=web_row(SUPPLIER)
         browser.inspect_supplier.return_value=SUPPLIER
@@ -199,18 +199,24 @@ class ReceiptTests(unittest.TestCase):
         path, report = synthetic_manifest(self.root, second=PRODUCT, suppliers=(SUPPLIER, SUPPLIER))
         self.assertEqual(len(build_supplier_plan(path, report, SUPPLIER).products), 2)
 
-    def test_cancel_before_upload_and_after_upload_is_respected(self):
-        for consent, upload_count in (([False], 0), ([True, False], 1)):
-            with self.subTest(consent=consent), redirect_stdout(StringIO()):
-                browser = Mock()
-                order = web_row(SUPPLIER)
-                browser.first_entry.return_value = order
-                browser.inspect_supplier.return_value = SUPPLIER
+    def test_uploads_first_and_only_asks_final_receipt_confirmation(self):
+        for accepted in (False,True):
+            with self.subTest(accepted=accepted),redirect_stdout(StringIO()):
+                browser=Mock()
+                browser.first_entry.return_value=web_row(SUPPLIER)
+                browser.inspect_supplier.return_value=SUPPLIER
                 for record in self.report["records"]:
-                    record["supplier"] = SUPPLIER
-                receipt.run_receipt(browser, self.path, self.report, confirm_action=Mock(side_effect=consent))
-                self.assertEqual(browser.upload.call_count, upload_count)
-                browser.finish.assert_not_called()
+                    record["supplier"]=SUPPLIER
+                def consent(action,supplier):
+                    self.assertEqual((action,supplier),("签收",SUPPLIER))
+                    browser.upload.assert_called_once()
+                    browser.finish.assert_not_called()
+                    return accepted
+                confirm=Mock(side_effect=consent)
+                receipt.run_receipt(browser,self.path,self.report,confirm_action=confirm)
+                confirm.assert_called_once_with("签收",SUPPLIER)
+                browser.upload.assert_called_once()
+                self.assertEqual(browser.finish.call_count,int(accepted))
 
     def test_unexpected_cli_error_has_location_without_private_message(self):
         def failed_browser(*_args, **_kwargs):
