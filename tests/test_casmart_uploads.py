@@ -222,6 +222,7 @@ class CasmartImageUploadTests(unittest.TestCase):
         form=state[1]
         self.assertEqual(form["layout"],"casmart-inspection-images")
         self.assertEqual(len(form["inputs"]),1)
+        self.assertTrue(form["products"])
         self.assertEqual(form["inputs"][0]["category"],"验货照片")
         materials=os.environ.get("CASMART_RECEIPT_MATERIALS")
         if materials:

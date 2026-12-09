@@ -161,15 +161,13 @@ class ReceiptTests(unittest.TestCase):
 
     def test_layout_preflight_failure_stops_before_upload_or_confirmation(self):
         browser=Mock()
-        browser.first_entry.return_value=web_row(SUPPLIER)
-        browser.inspect_supplier.return_value=SUPPLIER
+        browser.scan.side_effect=[(web_row(SUPPLIER),),()]
+        browser.inspect_details.return_value=(SUPPLIER,(PRODUCT,OTHER))
         for record in self.report["records"]:
             record["supplier"]=SUPPLIER
         browser.preflight_upload.side_effect=ReceiptStopped("上传控件不匹配")
-        consent=Mock(return_value=True)
         with redirect_stdout(StringIO()),self.assertRaisesRegex(ReceiptStopped,"上传控件"):
-            receipt.run_receipt(browser,self.path,self.report,confirm_action=consent)
-        consent.assert_not_called()
+            receipt.run_receipt(browser,self.path,self.report)
         browser.upload.assert_not_called()
         browser.finish.assert_not_called()
 
@@ -199,24 +197,17 @@ class ReceiptTests(unittest.TestCase):
         path, report = synthetic_manifest(self.root, second=PRODUCT, suppliers=(SUPPLIER, SUPPLIER))
         self.assertEqual(len(build_supplier_plan(path, report, SUPPLIER).products), 2)
 
-    def test_uploads_first_and_only_asks_final_receipt_confirmation(self):
-        for accepted in (False,True):
-            with self.subTest(accepted=accepted),redirect_stdout(StringIO()):
-                browser=Mock()
-                browser.first_entry.return_value=web_row(SUPPLIER)
-                browser.inspect_supplier.return_value=SUPPLIER
-                for record in self.report["records"]:
-                    record["supplier"]=SUPPLIER
-                def consent(action,supplier):
-                    self.assertEqual((action,supplier),("签收",SUPPLIER))
-                    browser.upload.assert_called_once()
-                    browser.finish.assert_not_called()
-                    return accepted
-                confirm=Mock(side_effect=consent)
-                receipt.run_receipt(browser,self.path,self.report,confirm_action=confirm)
-                confirm.assert_called_once_with("签收",SUPPLIER)
-                browser.upload.assert_called_once()
-                self.assertEqual(browser.finish.call_count,int(accepted))
+    def test_uploads_and_signs_matching_order_without_terminal_confirmation(self):
+        browser=Mock()
+        browser.scan.side_effect=[(web_row(SUPPLIER),),()]
+        browser.inspect_details.return_value=(SUPPLIER,(PRODUCT,OTHER))
+        for record in self.report["records"]:
+            record["supplier"]=SUPPLIER
+        with redirect_stdout(StringIO()), patch("builtins.input",side_effect=AssertionError("不得再次询问")):
+            receipt.run_receipt(browser,self.path,self.report)
+        browser.upload.assert_called_once()
+        browser.finish.assert_called_once()
+        browser.return_to_list.assert_called_once()
 
     def test_unexpected_cli_error_has_location_without_private_message(self):
         def failed_browser(*_args, **_kwargs):

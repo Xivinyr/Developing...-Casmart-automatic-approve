@@ -59,6 +59,7 @@ class SupplierPlan:
     supplier: str
     products: tuple[ReceiptPlan, ...]
     files: tuple[Attachment, ...]
+    web_products: tuple[str, ...] = ()
 
     @property
     def names(self):

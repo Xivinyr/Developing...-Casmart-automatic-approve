@@ -1,4 +1,4 @@
-"""先打开签收入口，再按表单供应商汇总清单中的商品附件。"""
+"""逐单核对本批次供应商和商品，自动上传签收，直至没有匹配的待签收单。"""
 import argparse
 from pathlib import Path
 from dataclasses import dataclass, replace
@@ -16,11 +16,12 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 import songshen as shared
 from order_list import (MAX_SCAN_PAGES, LOADING, PAGERS, READ_SCOPE, Order, Page, OrderListBrowser,
-                        OrderListStopped, PROJECT, SUPPLIER_HEADERS, product_key)
+                        OrderListStopped, PROJECT, PRODUCT_COLUMNS, SUPPLIER_HEADERS, product_key)
 from attachments.suppliers import enrich_manifest
 from receipt_uploads import READ_CASMART_IMAGE_FORM, image_gallery, image_receipts_match
 from receipt_workflow import READ_WORKFLOW
-from receipt_materials import (REQUIRED, ReceiptStopped, accepts_file, build_plan, build_supplier_plan,
+from receipt_batch import READ_ENTRY, READ_DETAIL_TABLES, match_batch_plan
+from receipt_materials import (REQUIRED, ReceiptStopped, accepts_file, build_plan,
                               catalog, load_manifest, record_supplier)
 
 
@@ -150,6 +151,7 @@ class ReceiptBrowser(OrderListBrowser):
 
     def __init__(self, driver, product_column=None, timeout=shared.WAIT_TIME, *, supplier_column=None, supplier_names=()):
         super().__init__(driver, product_column, timeout, supplier_column=supplier_column)
+        self.list_url = driver.current_url
         self.open_url = None
         self.image_uploads = []
         self.failed_messages = set()
@@ -173,9 +175,8 @@ class ReceiptBrowser(OrderListBrowser):
             rows = []
             for button in buttons:
                 # 只保存按钮周围的可见内容以核对刷新，无需展开表格的任何列。
-                text = driver.execute_script(
-                    "return (arguments[0].closest('tr,[role=row]') || arguments[0].parentElement).innerText", button)
-                order = Order(("签收入口",), (text,), "", True)
+                identity = driver.execute_script(READ_ENTRY, button)
+                order = Order(("签收入口", "单据抬头", "入口地址", "入口操作", "入口标识"), tuple(identity), "", True)
                 rows.append((order, button))
             pager = pagers[0] if pagers else None
             marker = "|".join(element.text for element in pager.find_elements(By.CSS_SELECTOR,
@@ -199,7 +200,9 @@ class ReceiptBrowser(OrderListBrowser):
                 ['上一页','下一页','上页','下页'].includes(element.innerText.replace(/\s/g, '')));
         """):
             raise ReceiptStopped("分页控件无法识别，请先核对列表。")
-        return ReceiptPage(page.rows, page.pager, page.marker, page.rendered, scope)
+        # 相邻空页没有行可比较；稳定的新页码也是空页翻页完成的依据。
+        rendered = page.rendered + (("empty-page", page.marker),) if not page.rows and page.marker else page.rendered
+        return ReceiptPage(page.rows, page.pager, page.marker, rendered, scope)
 
     def page(self, changed=None):
         previous, since = None, None
@@ -224,6 +227,28 @@ class ReceiptBrowser(OrderListBrowser):
             return current
 
         return self.wait(stable, "签收入口或分页未稳定，请核对页面加载状态。")
+
+    def scan(self):
+        """支持翻页；无签收入口时再查一页，连续两页为空即结束。"""
+        self.guard()
+        self.require_no_dialog()
+        page = self.first_page()
+        rows, seen, empty_pages = [], set(), 0
+        for number in range(1, MAX_SCAN_PAGES + 1):
+            key = ("marker", page.marker) if page.marker else ("content", page.content)
+            if key in seen:
+                raise ReceiptStopped("签收分页内容重复，无法确认完整范围。")
+            seen.add(key)
+            rows.extend(replace(order, page=number, position=position)
+                        for position, (order, _button) in enumerate(page.rows, 1))
+            empty_pages = 0 if page.rows else empty_pages + 1
+            if empty_pages >= 2:
+                return tuple(rows)
+            next_page = self.move("next", page)
+            if next_page is None:
+                return tuple(rows)
+            page = next_page
+        raise ReceiptStopped("超过扫描页数，未确认全部签收入口。")
 
     def first_entry(self):
         page = self.first_page()
@@ -254,7 +279,7 @@ class ReceiptBrowser(OrderListBrowser):
         for path in self.contexts():
             # 完整页面只有在行按钮引起页面跳转后才允许作为签收区域。
             full_page = self.driver.execute_script("return location.href") != self.open_url
-            native = self.driver.execute_script(READ_CASMART_IMAGE_FORM, FINAL_LABELS, full_page)
+            native = self.driver.execute_script(READ_CASMART_IMAGE_FORM, FINAL_LABELS, full_page, sorted(suppliers))
             found = native or self.driver.execute_script(READ_RECEIPT_FORM, FINAL_LABELS, full_page, sorted(suppliers))
             for form in found:
                 forms.append((path, form))
@@ -263,7 +288,13 @@ class ReceiptBrowser(OrderListBrowser):
         if not forms:
             return None
         path, form = forms[0]
-        form["supplier_name"] = form_supplier(form, suppliers, self.supplier_names)
+        self.enter(path)
+        details = self.driver.execute_script(READ_DETAIL_TABLES, form["root"],
+            sorted(PRODUCT_COLUMNS | {"商品信息"}), sorted(suppliers))
+        if not form["suppliers"]:
+            form["suppliers"] = details["suppliers"]
+        form["supplier_name"] = form_supplier(form, suppliers)
+        form["products"] = tuple(map(product_key, details["products"]))
         if not form["supplier_name"]:
             return None
         if supplier is not None and form["supplier_name"] != product_key(supplier):
@@ -305,11 +336,43 @@ class ReceiptBrowser(OrderListBrowser):
 
         return self.wait(stable, "未读到签收表单的供应商名称，请检查页面。")
 
+    def inspect_details(self):
+        previous, since = None, None
+
+        def stable():
+            nonlocal previous, since
+            state = self.read_form()
+            if not state:
+                previous, since = None, None
+                return False
+            form = state[1]
+            details = form["supplier_name"], form["products"]
+            now = time.monotonic()
+            if details != previous:
+                previous, since = details, now
+            seconds = RECEIPT_LIST_STABLE_SECONDS if details[1] else RECEIPT_EMPTY_RECHECK_SECONDS
+            return details if now - since >= seconds else False
+
+        return self.wait(stable, "签收表单的供应商及商品明细尚未稳定。")
+
+    def return_to_list(self):
+        """每单结束后重新读取列表，不复用签收前的分页位置和按钮。"""
+        self.guard_receipt()
+        self.driver.get(self.list_url)
+        self.open_url = None
+        self.image_uploads = []
+        self.failed_messages = set()
+        # 沿用初始筛选范围，跳转后的真实筛选变化仍须停止。
+        self.page()
+
     def checked_form(self, plan):
-        return self.read_form(plan.supplier)
+        state = self.read_form(plan.supplier)
+        if state and plan.web_products and state[1]["products"] != plan.web_products:
+            raise ReceiptStopped("签收表单上的商品明细在核对后发生变化。")
+        return state
 
     def preflight_upload(self, plan):
-        """先核对真实上传区，再询问用户是否上传；上传前还会重复核对。"""
+        """先核对真实上传区、文件和单据归属；上传前还会重复核对。"""
         _path, form = self.wait(lambda: self.checked_form(plan), "无法再次核对该供应商的签收表单。")
         if form["files"] or any(slot["selected"] for slot in form["inputs"]):
             raise ReceiptStopped("签收表单已经有附件，请先在网页核对，避免重复上传。")
@@ -517,50 +580,56 @@ def show_plan(plan):
         print(f"  {file.category}  {file.path.name}  ({file.size} 字节)")
 
 
-def confirm(action, supplier):
-    try:
-        return input(f"核对供应商「{supplier}」及商品材料后输入“{action}”，直接回车取消：").strip() == action
-    except EOFError:
-        return False
-
-
-def run_receipt(browser, manifest, report, *, confirm_action=confirm):
-    entry = browser.first_entry()
-    if entry is None:
-        print("复查后没有可用的签收按钮。")
-        return
-    browser.open_receipt(entry)
-    supplier = browser.inspect_supplier()
-    plan = build_supplier_plan(manifest, report, supplier)
-    print(f"\n签收页供应商「{plan.supplier}」，清单匹配到 {len(plan.products)} 条商品记录。")
-    for item in plan.products:
-        show_plan(item)
-    warnings = plan.products[0].warnings
-    if warnings:
-        print(f"分类批次有 {warnings} 条格式警告，请查阅原清单。")
-    browser.preflight_upload(plan)
-    print(f"本次上传 {len(plan.files)} 个文件，网页上传控件已核对；现在开始上传，同类同内容文件合并上传。")
-    browser.upload(plan)
-    print(f"页面已确认 {len(plan.files)} 个文件都上传成功。请在浏览器核对附件后确认签收。")
-    if not confirm_action("签收", plan.supplier):
-        print("最终签收已取消。附件可能已暂存，请在网页核对。")
-        return
-    workflow = browser.finish(plan)
-    if workflow is True:
-        print(f"供应商「{plan.supplier}」签收及审批流已提交，已看到网页成功提示。")
-    else:
-        print(f"供应商「{plan.supplier}」签收成功，已看到明确的网页提示。")
+def run_receipt(browser, manifest, report):
+    """每次只处理一张已完整匹配的单据，成功后重新扫描全部分页。"""
+    visited, used = set(), set()
+    completed, skipped = 0, 0
+    while True:
+        entries = browser.scan()
+        fresh = [entry for entry in entries if entry.fingerprint not in visited]
+        if not fresh:
+            print(f"本次检查结束：签收成功 {completed} 单，跳过 {skipped} 单，没有其余匹配的待签收条目。")
+            return completed
+        fingerprints = [entry.fingerprint for entry in entries]
+        if len(set(fingerprints)) != len(fingerprints):
+            raise ReceiptStopped("有无法区分的重复签收入口，请先核对列表。")
+        entry = fresh[0]
+        visited.add(entry.fingerprint)
+        browser.open_receipt(entry)
+        supplier, products = browser.inspect_details()
+        plan, indices, reason = match_batch_plan(manifest, report, supplier, products, used)
+        if plan is None:
+            skipped += 1
+            print(f"[跳过] 供应商「{supplier}」：{reason}。商品：{'、'.join(products) or '未识别'}")
+        else:
+            print(f"\n签收页供应商「{plan.supplier}」，{len(products)} 条商品明细与本批次对应。")
+            for item in plan.products:
+                show_plan(item)
+            warnings = plan.products[0].warnings
+            if warnings:
+                print(f"分类批次有 {warnings} 条格式警告，请查阅原清单。")
+            browser.preflight_upload(plan)
+            print(f"本次上传 {len(plan.files)} 个文件，单据及控件已核对；同类同内容文件合并上传。")
+            browser.upload(plan)
+            print(f"页面已确认 {len(plan.files)} 个文件上传成功，继续自动签收。")
+            workflow = browser.finish(plan)
+            used.update(indices)
+            completed += 1
+            result = "签收及审批流已提交" if workflow is True else "签收成功"
+            print(f"供应商「{plan.supplier}」{result}，已看到网页成功提示。")
+        print("正在返回列表，继续检查其余待签收条目……", flush=True)
+        browser.return_to_list()
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="先打开签收入口，再按供应商汇总分类附件")
+    parser = argparse.ArgumentParser(description="逐单核对本批次商品，自动上传并连续签收")
     parser.add_argument("--folder", "--manifest", dest="source", help="分类批次文件夹或其中的 manifest.json")
     parser.add_argument("--supplier-source", help="含供应商列的原采购表 XLSX，用于补齐清单")
     parser.add_argument("--supplier-column", help="签收页的供应商字段名，默认识别常用名称")
     parser.add_argument("--product-column", help=argparse.SUPPRESS)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-list", action="store_true", help="登录，只读预览可用签收按钮")
-    mode.add_argument("--execute", action="store_true", help="匹配并上传供应商附件，仅在最终签收前确认")
+    mode.add_argument("--execute", action="store_true", help="核对供应商及完整商品明细，自动上传并连续签收匹配的单据")
     parser.add_argument("--via-casmart", action="store_true", help="从商城入口登录")
     parser.add_argument("--wait-on-exit", action="store_true", help="保留任务窗口，回车关闭")
     args = parser.parse_args(argv)

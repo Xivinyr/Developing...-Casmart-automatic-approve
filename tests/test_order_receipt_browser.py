@@ -243,8 +243,10 @@ class ReceiptBrowserTests(unittest.TestCase):
     def events(self):
         return self.driver.execute_script("return window.events")
 
-    def execute(self, browser, consent=lambda *_: True):
-        receipt.run_receipt(browser, self.manifest, self.report, confirm_action=consent)
+    def execute(self, browser):
+        entry = browser.first_entry()
+        with patch.object(browser, "scan", side_effect=[(entry,), ()]), patch.object(browser, "return_to_list"):
+            return receipt.run_receipt(browser, self.manifest, self.report)
 
     def test_upload_all_and_confirm_same_order_for_single_and_split_forms(self):
         for mode in ("single", "split"):
@@ -298,21 +300,21 @@ class ReceiptBrowserTests(unittest.TestCase):
         browser = self.start("screenshot-merged-rows")
         with redirect_stdout(StringIO()), patch.object(
                 browser, "table_rows", side_effect=AssertionError("无需解析合并行的商品列")):
-            self.execute(browser, consent=lambda *_: False)
-        self.assertEqual([event[0] for event in self.events()], ["open", "upload"])
+            self.execute(browser)
+        self.assertEqual([event[0] for event in self.events()], ["open", "upload", "finish"])
 
     def test_initial_scope_can_finish_async_filter_controls_and_defaults(self):
         for mode in ("async-filter-bootstrap", "async-filter-default"):
             with self.subTest(mode=mode), redirect_stdout(StringIO()):
                 browser = self.start(mode)
-                self.execute(browser, consent=lambda *_: False)
-                self.assertEqual([event[0] for event in self.events()], ["open", "upload"])
+                self.execute(browser)
+                self.assertEqual([event[0] for event in self.events()], ["open", "upload", "finish"])
 
     def test_initially_blank_page_can_load_receipt_iframe(self):
         browser = self.start("async-receipt-frame")
         with redirect_stdout(StringIO()):
-            self.execute(browser, consent=lambda *_: False)
-        self.assertEqual([event[0] for event in self.events()], ["open", "upload"])
+            self.execute(browser)
+        self.assertEqual([event[0] for event in self.events()], ["open", "upload", "finish"])
 
     def test_changed_filter_after_entry_is_ready_stops_before_click(self):
         browser = self.start("async-filter-bootstrap")
@@ -329,30 +331,31 @@ class ReceiptBrowserTests(unittest.TestCase):
         browser.open_receipt(entry)
         self.assertEqual(self.events(), [["open", SUPPLIER]])
 
-    def test_supplier_only_form_collects_all_its_manifest_records(self):
+    def test_supplier_only_form_is_skipped_without_complete_product_details(self):
         with redirect_stdout(StringIO()):
             browser = self.start("supplier-only")
             self.execute(browser)
-        self.assertEqual(self.events()[-1], ["finish", SUPPLIER])
+        self.assertEqual(self.events(), [["open", SUPPLIER]])
 
     def test_unsafe_detail_stops_before_upload(self):
-        for mode, reason in (("wrong-supplier", "没有该供应商"), ("existing", "已经有附件"),
-                             ("multiple-suppliers", "多个供应商")):
+        for mode, reason in (("existing", "已经有附件"), ("multiple-suppliers", "多个供应商")):
             with self.subTest(mode=mode), redirect_stdout(StringIO()):
                 browser = self.start(mode)
                 with self.assertRaisesRegex(ReceiptStopped, reason):
                     self.execute(browser)
                 self.assertEqual(self.events(), [["open", SUPPLIER]])
 
-    def test_supplier_changed_at_final_confirmation_is_not_signed(self):
+    def test_supplier_changed_after_upload_is_not_signed(self):
         browser = self.start("single")
+        original = browser.upload
 
-        def consent(*_args):
+        def upload(plan):
+            original(plan)
             self.driver.execute_script("document.querySelector('.el-dialog p').textContent = '供应商：合成供应商乙'")
-            return True
 
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(ReceiptStopped, "供应商.*变化"):
-            self.execute(browser, consent=consent)
+        with patch.object(browser, "upload", side_effect=upload), redirect_stdout(StringIO()), \
+                self.assertRaisesRegex(ReceiptStopped, "供应商.*变化"):
+            self.execute(browser)
         self.assertEqual([event[0] for event in self.events()], ["open", "upload"])
 
     def test_late_button_is_waited_for_before_exiting(self):
@@ -369,11 +372,9 @@ class ReceiptBrowserTests(unittest.TestCase):
 
     def test_upload_error_does_not_reach_final_confirmation(self):
         browser = self.start("failed")
-        consent = Mock(return_value=True)
         with redirect_stdout(StringIO()):
             with self.assertRaisesRegex(ReceiptStopped, "上传失败"):
-                self.execute(browser, consent=consent)
-        consent.assert_not_called()
+                self.execute(browser)
         self.assertEqual([event[0] for event in self.events()], ["open", "upload"])
 
     def test_ambiguous_completion_causes_no_retry(self):

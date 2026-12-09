@@ -115,7 +115,7 @@ class TaskMenu:
         approval = ttk.LabelFrame(body, text="Casmart 采购单据", padding=(12, 6))
         approval.grid(sticky="ew")
         self.add_task(approval, "自动送审", "完成学校认证后，按原流程送审线下采购单据。", self.submit)
-        self.add_task(approval, "采购单据签收", "按供应商匹配并上传材料，终端确认一次后完成签收。", self.receive_order)
+        self.add_task(approval, "采购单据签收", "逐单核对本批次商品，自动上传并连续签收匹配的单据。", self.receive_order)
         self.add_task(approval, "自动删除", "预览筛选范围，逐条处理有可用删除按钮的单据。", self.delete_orders)
         self.add_task(approval, "仅验证登录", "登录并进入单据列表，适合检查学校认证。", self.login_only)
 

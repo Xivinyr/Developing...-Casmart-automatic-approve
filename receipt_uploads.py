@@ -25,8 +25,12 @@ const files = [...gallery.querySelectorAll('li')].map(element => {
     } catch {}
     return {element, source, name: '', status: element.matches('.img_inDB') && source ? 'success' : 'unknown'};
 });
+const supplierLabels = arguments[2] || ['商家','供应商','供应商名称'];
+const suppliers = [...form.querySelectorAll('label')].filter(label =>
+    visible(label) && supplierLabels.includes(label.innerText.replace(/[\s：:]/g,'')))
+    .map(label => label.nextElementSibling).filter(visible).map(value => value.innerText.trim());
 return [{
-    root, text: root.innerText, suppliers: [], buttons: [button], files,
+    root, text: root.innerText, suppliers, buttons: [button], files,
     layout: 'casmart-inspection-images',
     inputs: [{input, accept: input.accept, multiple: input.multiple, selected: input.files.length,
         category: '验货照片', max_files: 30, max_bytes: 10 * 1024 * 1024,
