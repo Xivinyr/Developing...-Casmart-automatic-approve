@@ -8,6 +8,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from urllib.parse import urlsplit
 
+from task_runtime import console_python, resolve_selenium_python
+
 
 PROJECT = Path(__file__).resolve().parent
 CONFIG = PROJECT / "config.example.json"
@@ -117,19 +119,29 @@ class TaskMenu:
         )
 
     def submit(self):
-        self.start([sys.executable, str(PROJECT / "songshen.py"), "--wait-on-exit"], "自动送审", console=True)
+        self.start_casmart("songshen.py", "自动送审")
 
     def login_only(self):
-        self.start([sys.executable, str(PROJECT / "songshen.py"), "--login-only"], "仅验证登录", console=True)
+        self.start_casmart("songshen.py", "仅验证登录", "--login-only")
 
     def receive_order(self):
-        self.start([sys.executable, str(PROJECT / "order_receipt.py"), "--execute", "--wait-on-exit"],
-                   "采购单据签收", console=True)
+        self.start_casmart("order_receipt.py", "采购单据签收", "--execute")
 
     def delete_orders(self):
         # 删除是独立任务，不能由送审或附件分类流程自动触发。
-        self.start([sys.executable, str(PROJECT / "order_delete.py"), "--execute", "--wait-on-exit"],
-                   "自动删除", console=True)
+        self.start_casmart("order_delete.py", "自动删除", "--execute")
+
+    def start_casmart(self, script, label, *arguments):
+        if self.process is not None:
+            return
+        try:
+            python = resolve_selenium_python()
+        except RuntimeError as exc:
+            self.status.set(f"{label}未启动：报账运行环境不可用。")
+            messagebox.showerror("报账运行环境不可用", str(exc), parent=self.root)
+            return
+        # 登录和送审均保留控制台结果；不会因从其他 Python 打开菜单而误用环境。
+        self.start([python, str(PROJECT / script), *arguments, "--wait-on-exit"], label, console=True)
 
     def local_xlsx(self):
         filename = filedialog.askopenfilename(parent=self.root, title="选择导出的报账表格", filetypes=[("Excel 表格", "*.xlsx")])
@@ -140,7 +152,7 @@ class TaskMenu:
             messagebox.showwarning("请选择 XLSX 表格", "请选择腾讯文档导出的 .xlsx 文件。", parent=self.root)
             return
         self.start(
-            [sys.executable, "-m", "attachments", "xlsx", str(source), "--config", str(CONFIG),
+            [str(console_python()), "-m", "attachments", "xlsx", str(source), "--config", str(CONFIG),
              "--output", str(OUTPUTS)],
             "本地 XLSX 附件分类", attachment=True,
         )
@@ -177,7 +189,7 @@ class TaskMenu:
         if selection is None:
             return
         url, batch = selection
-        args = [node, str(PROJECT / "browser" / "authorized.mjs"), url, sys.executable, str(CONFIG), "T"]
+        args = [node, str(PROJECT / "browser" / "authorized.mjs"), url, str(console_python()), str(CONFIG), "T"]
         if batch:
             args.append(batch)
         args.append("--selection-only")
