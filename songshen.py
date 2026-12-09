@@ -252,6 +252,9 @@ def safe_click(driver, element):
             clicker()
             time.sleep(0.5)
             return True
+        except (StaleElementReferenceException, NoSuchFrameException):
+            # 页面已换掉节点，其他点击方式也不能继续使用这个旧元素。
+            raise
         except Exception as exc:
             click_errors.append(type(exc).__name__)
 
@@ -817,9 +820,9 @@ def choose_approval_flow_if_needed(driver):
 
 def find_confirm_buttons_in_current_context(driver, root=None):
     xpath = (
-        "//button | //a | //*[@role='button'] | "
-        "//*[contains(@class, 'el-button')] | //*[contains(@class, 'ant-btn')] | "
-        "//*[contains(@class, 'layui-layer-btn')] | //span"
+        ".//button | .//a | .//*[@role='button'] | "
+        ".//*[contains(@class, 'el-button')] | .//*[contains(@class, 'ant-btn')] | "
+        ".//*[contains(@class, 'layui-layer-btn')] | .//span"
     )
     search_root = root or driver
     candidates = [
@@ -837,6 +840,9 @@ def find_confirm_buttons_in_current_context(driver, root=None):
         if not any(keyword in text for keyword in CONFIRM_KEYWORDS):
             continue
         if any(keyword in text for keyword in CANCEL_KEYWORDS):
+            continue
+        if root is None and text in SUBMIT_KEYWORDS:
+            # iframe 的无弹窗兜底搜索不能把列表行的“送审”当成确认。
             continue
 
         button = clickable_ancestor(driver, candidate)
@@ -875,24 +881,27 @@ def find_confirm_button_in_frames(driver, depth=0, max_depth=3):
     if depth >= max_depth:
         return None
 
-    frames = driver.find_elements(By.CSS_SELECTOR, "iframe, frame")
-    for index in range(len(frames)):
-        try:
-            driver.switch_to.frame(index)
-            buttons = find_confirm_buttons_in_current_context(driver)
+    frames = find_visible_elements(driver, By.CSS_SELECTOR, "iframe, frame")
+    for frame in frames:
+        driver.switch_to.frame(frame)
+        # iframe 中也优先限定弹窗范围；只有独立确认页才使用按钮兜底。
+        buttons = []
+        for modal in reversed(visible_modal_containers(driver)):
+            buttons = find_confirm_buttons_in_current_context(driver, root=modal)
             if buttons:
-                print(f"在第 {depth + 1} 层 iframe 中找到确认按钮。")
-                return buttons[0]
+                break
+        if not buttons:
+            buttons = find_confirm_buttons_in_current_context(driver)
+        if buttons:
+            print(f"在第 {depth + 1} 层 iframe 中找到确认按钮。")
+            return buttons[0]
 
-            nested_button = find_confirm_button_in_frames(driver, depth + 1, max_depth)
-            if nested_button:
-                return nested_button
+        nested_button = find_confirm_button_in_frames(driver, depth + 1, max_depth)
+        if nested_button:
+            return nested_button
+        driver.switch_to.parent_frame()
 
-            driver.switch_to.parent_frame()
-        except Exception:
-            driver.switch_to.default_content()
-
-    driver.switch_to.default_content()
+    # 未找到时保留调用层级，交给上层回到父 frame，避免嵌套搜索错层。
     return None
 
 
@@ -914,6 +923,13 @@ def find_confirm_button(driver):
 
 
 def print_dialog_debug(driver):
+    try:
+        _print_dialog_debug(driver)
+    except (StaleElementReferenceException, NoSuchFrameException, NoSuchElementException):
+        print("页面仍在刷新，暂时无法读取弹窗详情。")
+
+
+def _print_dialog_debug(driver):
     driver.switch_to.default_content()
     modal_xpath = (
         "//*[contains(@class, 'layui-layer') or contains(@class, 'el-dialog') "
@@ -938,32 +954,62 @@ def print_dialog_debug(driver):
             print(f"  - {text}")
 
 
-def has_visible_modal(driver):
-    return bool(visible_modal_containers(driver))
+def has_visible_modal(driver, depth=0):
+    if visible_modal_containers(driver):
+        return True
+    if depth < 3:
+        for frame in find_visible_elements(driver, By.CSS_SELECTOR, "iframe, frame"):
+            driver.switch_to.frame(frame)
+            try:
+                if has_visible_modal(driver, depth + 1):
+                    return True
+            finally:
+                driver.switch_to.parent_frame()
+    return False
+
+
+def submit_dialog_closed(driver):
+    # 确认后 iframe 本身可能被删除，每次都从顶层重新检查。
+    driver.switch_to.default_content()
+    return not has_visible_modal(driver)
 
 
 def confirm_submit_dialog(driver):
     """确认送审弹窗。"""
     time.sleep(AFTER_SUBMIT_CLICK_SECONDS)
 
-    end_time = time.time() + WAIT_TIME
-    while time.time() < end_time:
-        choose_approval_flow_if_needed(driver)
-        confirm_btn = find_confirm_button(driver)
-        if confirm_btn:
+    end_time = time.monotonic() + WAIT_TIME
+    refresh_reported = False
+    while time.monotonic() < end_time:
+        try:
+            choose_approval_flow_if_needed(driver)
+            confirm_btn = find_confirm_button(driver)
+            if not confirm_btn:
+                time.sleep(0.2)
+                continue
             print(f"发现送审确认按钮，正在确认：{describe_element(confirm_btn)}")
-            if safe_click(driver, confirm_btn):
-                try:
-                    WebDriverWait(driver, 5).until(lambda d: not has_visible_modal(d))
-                    print("确认弹窗已关闭。")
-                except TimeoutException:
-                    print("已尝试点击确认，但确认弹窗仍未关闭。")
-                    print_dialog_debug(driver)
-                    return False
-                return True
-            return False
+            if not safe_click(driver, confirm_btn):
+                return False
+        except (StaleElementReferenceException, NoSuchFrameException, NoSuchElementException):
+            # 仅在点击前节点失效时重新定位；不复用旧按钮，也不重发列表送审。
+            if not refresh_reported:
+                print("送审弹窗正在刷新，重新定位确认按钮……")
+                refresh_reported = True
+            driver.switch_to.default_content()
+            time.sleep(0.2)
+            continue
 
-        time.sleep(0.5)
+        # 点击成功后只观察关闭状态；等待期间的重绘不会再次点击确认。
+        try:
+            WebDriverWait(driver, 5, ignored_exceptions=(
+                StaleElementReferenceException, NoSuchFrameException, NoSuchElementException,
+            )).until(submit_dialog_closed)
+            print("确认弹窗已关闭。")
+            return True
+        except TimeoutException:
+            print("已尝试点击确认，但尚未确认弹窗关闭，请检查浏览器。")
+            print_dialog_debug(driver)
+            return False
 
     print("未找到确认按钮，本次送审可能没有弹窗或弹窗文案已变化。")
     print(f"点击送审后的当前地址：{driver.current_url}")
@@ -972,11 +1018,15 @@ def confirm_submit_dialog(driver):
 
 
 def print_toast_message(driver):
-    messages = find_visible_elements(driver, By.CSS_SELECTOR, ".el-message, .el-notification")
-    for message in messages:
-        text = message.text.strip()
-        if text:
-            print(f"系统提示：{text}")
+    try:
+        messages = find_visible_elements(driver, By.CSS_SELECTOR, ".el-message, .el-notification")
+        for message in messages:
+            text = message.text.strip()
+            if text:
+                print(f"系统提示：{text}")
+    except (StaleElementReferenceException, NoSuchFrameException):
+        # 短暂提示可能随列表刷新而消失，业务结果仍由列表状态核对。
+        pass
 
 
 def process_current_page(driver, view=None):
