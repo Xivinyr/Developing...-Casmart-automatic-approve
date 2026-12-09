@@ -6,7 +6,7 @@ conda activate reimbursement_auto
 python main.py
 ```
 
-在窗口中选择自动送审、采购单据签收、自动删除、仅验证登录、腾讯网页选区分类或本地 XLSX 附件分类。分类结果及删除记录可以从窗口中的“打开输出目录”查看。
+在窗口中选择自动送审、采购单据签收、自动删除、仅验证登录、飞书网页选区分类、腾讯网页选区分类或本地 XLSX 附件分类。分类结果及删除记录可以从窗口中的“打开输出目录”查看。
 
 日常开发目录为 `E:\Sync_Active\90_Developing...-Casmart-automatic-approve`，整个项目放在自己的子文件夹中。原 D 盘目录保留为本次迁移前的副本。
 
@@ -33,6 +33,14 @@ python main.py
 - [使用步骤、支持的页面结构与验证范围](docs/ORDER_DELETE.md)
 - 命令行只读预览：`python order_delete.py`
 - 本地逐条结果：`outputs/order-delete/run-*.jsonl`（禁止提交到 Git）
+
+## 飞书文档附件下载与分类
+
+选择“飞书网页选区分类”，粘贴飞书普通表格或知识库表格链接，在独立浏览器登录。选择 T 到 W 数据行并 Ctrl+C，回终端输入 c 下载分类；需要供应商时选 K 到 W。缺失发票可正常下载后输入 p 补齐，输入 q 退出。
+
+- [飞书操作步骤、独立脚本与验证范围](docs/FEISHU_ATTACHMENTS.md)
+- 独立入口：node browser/feishu.mjs
+- 与腾讯入口共用附件分类器，保留独立登录目录。用户已自行测试可用，详细验证范围见飞书说明。
 
 ## 腾讯文档附件下载与分类
 

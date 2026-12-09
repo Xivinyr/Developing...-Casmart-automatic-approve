@@ -1,29 +1,14 @@
-const docsOrigin = 'https://docs.qq.com';
+import { parseDocumentUrl, invoiceSource } from './document_sites.mjs';
 const maxPdfBytes = 30 * 1024 * 1024;
 const maxTotalBytes = 120 * 1024 * 1024;
 const maxRequests = 100;
 const totalMillis = 120_000;
 
-function docsLink(source) {
-  try {
-    // XLSX 只接受真正指向腾讯文档的绝对链接。文件名、预览文字和内网地址不参与。
-    const url = new URL(source);
-    const onDocs = url.hostname === 'docs.qq.com' || url.hostname.endsWith('.docs.qq.com');
-    if (onDocs && url.protocol === 'https:' && !url.port && !url.username && !url.password) {
-      url.hash = '';
-      return url.href;
-    }
-  } catch {
-    // 解析失败的来源保留为清单缺项。
-  }
-  return null;
-}
-
-async function fetchPdf(page, url, maxBytes, timeout) {
-  return page.evaluate(async ({ url, maxBytes, timeout, origin }) => {
+async function fetchPdf(page, url, maxBytes, timeout, origin, credentials) {
+  return page.evaluate(async ({ url, maxBytes, timeout, origin, credentials }) => {
     if (window.location.origin !== origin) throw Error('unexpected_page');
     const response = await fetch(url, {
-      credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(timeout),
+      credentials, redirect: 'error', signal: AbortSignal.timeout(timeout),
     });
     if (!response.ok || !response.body || Number(response.headers.get('Content-Length')) > maxBytes) {
       throw Error('pdf_unavailable');
@@ -55,11 +40,13 @@ async function fetchPdf(page, url, maxBytes, timeout) {
       binary += String.fromCharCode(...bytes.subarray(start, start + 8192));
     }
     return { base64: btoa(binary), size };
-  }, { url, maxBytes, timeout, origin: docsOrigin });
+  }, { url, maxBytes, timeout, origin, credentials });
 }
 
-export async function hydrateInvoiceLinks(page, sheets) {
+export async function hydrateInvoiceLinks(page, sheets, { provider = 'tencent' } = {}) {
   const result = { downloaded: 0, unavailable: 0 };
+  const documentUrl = parseDocumentUrl(page.url(), provider);
+  if (!documentUrl) return result;
   const fetched = new Map();
   const deadline = Date.now() + totalMillis;
   let left = maxTotalBytes;
@@ -67,7 +54,7 @@ export async function hydrateInvoiceLinks(page, sheets) {
     if (cell.invoice_link !== true) continue;
     for (const asset of cell.assets) {
       if (asset.base64 !== null) continue;
-      const url = docsLink(asset.source);
+      const url = invoiceSource(asset.source, provider);
       const maxBytes = Math.min(maxPdfBytes, left);
       const timeout = Math.min(12_000, deadline - Date.now());
       if (!url || page.isClosed()) {
@@ -76,7 +63,7 @@ export async function hydrateInvoiceLinks(page, sheets) {
       }
       if (!fetched.has(url) && fetched.size < maxRequests && maxBytes > 0 && timeout > 0) {
         try {
-          const pdf = await fetchPdf(page, url, maxBytes, timeout);
+          const pdf = await fetchPdf(page, url, maxBytes, timeout, documentUrl.origin, provider === 'feishu' ? 'include' : 'same-origin');
           fetched.set(url, pdf);
         } catch {
           fetched.set(url, null);

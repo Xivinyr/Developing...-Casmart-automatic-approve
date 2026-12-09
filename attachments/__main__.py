@@ -11,7 +11,7 @@ from .clipboard import ClipboardInputError, clipboard_sequence, read_html, read_
 
 CLIPBOARD_MESSAGES = {
     'clipboard_busy': '剪贴板暂时被占用，请回到表格重新复制后再试。',
-    'clipboard_has_no_html': '剪贴板没有表格格式。请在腾讯表格中选中单元格并按 Ctrl+C，再回到任务窗口。',
+    'clipboard_has_no_html': '剪贴板没有表格格式。请在飞书或腾讯表格中选中单元格并按 Ctrl+C，再回到任务窗口。',
     'clipboard_lock_failed': '无法读取剪贴板，请重新复制选区。',
     'clipboard_sequence_unavailable': '无法确认剪贴板更新，请在网页手动复制选区后输入 c。',
     'clipboard_not_updated': '没有收到本次自动复制的新内容，请在网页手动复制选区后输入 c。',

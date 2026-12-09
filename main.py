@@ -15,6 +15,7 @@ PROJECT = Path(__file__).resolve().parent
 CONFIG = PROJECT / "config.example.json"
 OUTPUTS = PROJECT / "outputs"
 ONLINE_TASK = "腾讯网页选区分类"
+FEISHU_TASK = "飞书网页选区分类"
 
 
 def is_tencent_sheet_url(url):
@@ -33,9 +34,31 @@ def is_tencent_sheet_url(url):
         return False
 
 
+def is_feishu_sheet_url(url):
+    """接受普通飞书表格和知识库内表格，完整保留 sheet 参数。"""
+    import re
+    try:
+        parsed = urlsplit(url)
+        return (
+            parsed.scheme == "https"
+            and bool(re.fullmatch(r"(?:[a-z0-9-]+\.)*feishu\.cn", parsed.hostname or ""))
+            and parsed.port in (None, 443)
+            and parsed.username is None
+            and "\\" not in url
+            and not any(char.isspace() for char in url)
+            and bool(re.fullmatch(r"/(?:sheets|wiki)/[A-Za-z0-9_-]+/?", parsed.path))
+        )
+    except ValueError:
+        return False
+
+
 class SheetSelectionDialog(simpledialog.Dialog):
+    def __init__(self, parent, title, provider="tencent"):
+        self.provider = provider
+        super().__init__(parent, title)
+
     def body(self, parent):
-        ttk.Label(parent, text="腾讯表格链接").grid(row=0, column=0, sticky="w", padx=(0, 12), pady=6)
+        ttk.Label(parent, text="飞书表格链接" if self.provider == "feishu" else "腾讯表格链接").grid(row=0, column=0, sticky="w", padx=(0, 12), pady=6)
         self.url = ttk.Entry(parent, width=48)
         self.url.grid(row=0, column=1, sticky="ew", pady=6)
         ttk.Label(parent, text="批次名（可选）").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=6)
@@ -54,8 +77,11 @@ class SheetSelectionDialog(simpledialog.Dialog):
 
     def validate(self):
         url, batch = self.url.get().strip(), self.batch.get().strip()
-        if not is_tencent_sheet_url(url):
-            messagebox.showwarning("链接格式不匹配", "请粘贴 https://docs.qq.com 开头的表格链接。", parent=self)
+        validator = is_feishu_sheet_url if self.provider == "feishu" else is_tencent_sheet_url
+        if not validator(url):
+            hint = ("请粘贴 https://租户.feishu.cn/sheets/… 或 /wiki/… 的表格链接。"
+                    if self.provider == "feishu" else "请粘贴 https://docs.qq.com 开头的表格链接。")
+            messagebox.showwarning("链接格式不匹配", hint, parent=self)
             return False
         if len(batch) > 40:
             messagebox.showwarning("批次名过长", "请使用不超过 40 个字的批次名。", parent=self)
@@ -93,8 +119,9 @@ class TaskMenu:
         self.add_task(approval, "自动删除", "预览筛选范围，逐条处理有可用删除按钮的单据。", self.delete_orders)
         self.add_task(approval, "仅验证登录", "登录并进入单据列表，适合检查学校认证。", self.login_only)
 
-        attachments = ttk.LabelFrame(body, text="腾讯文档附件", padding=(12, 6))
+        attachments = ttk.LabelFrame(body, text="文档附件下载与分类", padding=(12, 6))
         attachments.grid(sticky="ew", pady=(10, 0))
+        self.add_task(attachments, FEISHU_TASK, "手动复制飞书附件列，下载分类图片及发票。", self.feishu_sheet)
         self.add_task(attachments, ONLINE_TASK, "手动选取并复制表格，输入 c 提取图片及供应商。", self.online_sheet)
         self.add_task(attachments, "本地 XLSX 附件分类", "选择已导出的 XLSX，提取并分类其中的附件。", self.local_xlsx)
 
@@ -149,7 +176,7 @@ class TaskMenu:
             return
         source = Path(filename).resolve()
         if not source.is_file() or source.suffix.lower() != ".xlsx":
-            messagebox.showwarning("请选择 XLSX 表格", "请选择腾讯文档导出的 .xlsx 文件。", parent=self.root)
+            messagebox.showwarning("请选择 XLSX 表格", "请选择导出的 .xlsx 文件。", parent=self.root)
             return
         self.start(
             [str(console_python()), "-m", "attachments", "xlsx", str(source), "--config", str(CONFIG),
@@ -157,7 +184,10 @@ class TaskMenu:
             "本地 XLSX 附件分类", attachment=True,
         )
 
-    def online_sheet(self):
+    def feishu_sheet(self):
+        self.online_sheet(provider="feishu")
+
+    def online_sheet(self, provider="tencent"):
         # 先检查当前环境，避免收集链接后才发现运行时未安装。
         bundled_node = Path(sys.executable).with_name("node.exe")
         node = str(bundled_node) if bundled_node.is_file() else shutil.which("node")
@@ -185,16 +215,18 @@ class TaskMenu:
             )
             return
 
-        selection = SheetSelectionDialog(self.root, ONLINE_TASK).result
+        label = FEISHU_TASK if provider == "feishu" else ONLINE_TASK
+        selection = SheetSelectionDialog(self.root, label, provider=provider).result
         if selection is None:
             return
         url, batch = selection
-        args = [node, str(PROJECT / "browser" / "authorized.mjs"), url, str(console_python()), str(CONFIG), "T"]
+        script = "feishu.mjs" if provider == "feishu" else "authorized.mjs"
+        args = [node, str(PROJECT / "browser" / script), url, str(console_python()), str(CONFIG), "T"]
         if batch:
             args.append(batch)
         args.append("--selection-only")
         self.start(
-            args, ONLINE_TASK, console=True, attachment=True, env=env,
+            args, label, console=True, attachment=True, env=env,
         )
 
     def start(self, args, label, *, console=False, attachment=False, env=None):

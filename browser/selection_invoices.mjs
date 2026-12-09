@@ -1,6 +1,6 @@
 import { hydrateInvoiceLinks } from './invoice_links.mjs';
 
-const docsOrigin = 'https://docs.qq.com';
+import { parseDocumentUrl } from './document_sites.mjs';
 
 function invoiceName(value) {
   if (typeof value !== 'string') return null;
@@ -9,7 +9,7 @@ function invoiceName(value) {
     ? name : null;
 }
 
-async function visibleLinks(page, names) {
+async function visibleLinks(page, names, origin) {
   return page.evaluate(({ origin, names }) => {
     if (location.origin !== origin) return [];
     const wanted = new Set(names);
@@ -44,7 +44,7 @@ async function visibleLinks(page, names) {
       links.push({ label, download, href: anchor.href, col });
     }
     return links;
-  }, { origin: docsOrigin, names });
+  }, { origin, names });
 }
 
 function invoiceLinkEvidence(link) {
@@ -64,7 +64,7 @@ function invoiceLinkEvidence(link) {
   }
 }
 
-export async function hydrateVisibleSelectionInvoices(page, sheets) {
+export async function hydrateVisibleSelectionInvoices(page, sheets, { provider = 'tencent' } = {}) {
   const counts = { eligible: 0, matched: 0, downloaded: 0, unavailable: 0 };
   const selected = new Map();
   for (const sheet of sheets) for (const cell of sheet.cells) {
@@ -80,8 +80,9 @@ export async function hydrateVisibleSelectionInvoices(page, sheets) {
   const documentUrl = page.url();
   let links;
   try {
-    if (new URL(documentUrl).origin !== docsOrigin) return counts;
-    links = await visibleLinks(page, [...selected.keys()]);
+    const site = parseDocumentUrl(documentUrl, provider);
+    if (!site) return counts;
+    links = await visibleLinks(page, [...selected.keys()], site.origin);
   } catch {
     return counts;
   }
@@ -112,7 +113,7 @@ export async function hydrateVisibleSelectionInvoices(page, sheets) {
   counts.matched = candidates.length;
   if (!counts.matched) return counts;
 
-  await hydrateInvoiceLinks(page, [{ cells: candidates }]);
+  await hydrateInvoiceLinks(page, [{ cells: candidates }], { provider });
   if (!page.isClosed() && page.url() === documentUrl) {
     for (const cell of candidates) {
       if (cell.assets[0].base64 === null) continue;

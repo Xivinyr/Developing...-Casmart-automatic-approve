@@ -1,4 +1,4 @@
-const docsOrigin = 'https://docs.qq.com';
+import { parseDocumentUrl } from './document_sites.mjs';
 const maxAttempts = 60;
 const maxMillis = 60_000;
 
@@ -9,8 +9,8 @@ function pdfKey(name) {
 }
 
 // 只检查浏览器公开 DOM。由 Playwright 对已核对的元素执行普通点击。
-function inspectAttachment({ href, key, col, phase, file, before }) {
-  if (location.href !== href || location.origin !== 'https://docs.qq.com') return null;
+function inspectAttachment({ href, origin, provider, key, col, phase, file, before }) {
+  if (location.href !== href || location.origin !== origin) return null;
   const actions = 'a,button,[role="button"],[role="link"]';
   const gridCell = 'td,[role="gridcell"]';
   const activePanel = element => {
@@ -101,7 +101,8 @@ function inspectAttachment({ href, key, col, phase, file, before }) {
       || Array.from(card.querySelectorAll('h1,h2,h3,[role="heading"]'))
         .some(title => shown(title) && labels(title).some(fileLabel));
     if (!related || (card !== cell && cardNames(card).some(name => !fileLabel(name)))
-        || !Array.from(card.querySelectorAll(actions)).some(element => shown(element) && actionLabel(element, viewWords))) continue;
+        || (provider !== 'feishu' && !Array.from(card.querySelectorAll(actions))
+          .some(element => shown(element) && actionLabel(element, viewWords)))) continue;
     for (const button of downloadButtons(card)) {
       const panel = button.closest(cardSelector);
       if (!before.includes(button) && (!panel || !card.contains(panel)
@@ -111,7 +112,7 @@ function inspectAttachment({ href, key, col, phase, file, before }) {
   return targets.size === 1 ? targets.values().next().value : null;
 }
 
-export async function downloadVisibleSelectionInvoices(page, sheets) {
+export async function downloadVisibleSelectionInvoices(page, sheets, { provider = 'tencent' } = {}) {
   const result = { attempted: 0, downloaded: 0 };
   let initialUrl;
   try {
@@ -119,8 +120,8 @@ export async function downloadVisibleSelectionInvoices(page, sheets) {
   } catch {
     return result;
   }
-  if (initialUrl.origin !== docsOrigin || initialUrl.username || initialUrl.password
-      || !/^\/sheet(?:\/|$)/.test(initialUrl.pathname)) return result;
+  if (!parseDocumentUrl(initialUrl.href, provider)
+      || (provider === 'tencent' && !/^\/sheet(?:\/|$)/.test(initialUrl.pathname))) return result;
 
   const filenames = new Map();
   for (const sheet of sheets) for (const cell of sheet.cells) {
@@ -136,7 +137,7 @@ export async function downloadVisibleSelectionInvoices(page, sheets) {
   for (const [key, { count, col, empty }] of filenames) {
     if (count !== 1 || !empty) continue;
     if (Date.now() >= deadline || opened >= maxAttempts || page.isClosed() || page.url() !== initialUrl.href) break;
-    const args = { href: initialUrl.href, key, col };
+    const args = { href: initialUrl.href, origin: initialUrl.origin, provider, key, col };
     const timeLeft = max => Math.max(1, Math.min(max, deadline - Date.now()));
     let trigger;
     let before;

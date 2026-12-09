@@ -74,3 +74,33 @@ Chromium localhost smoke 实际输出：
 - [腾讯官方 OAuth 与接口介绍](https://docs.qq.com/open/document/app)：授权前提；未将智能表或收集表附件能力套用于普通表格。
 - [Playwright 官方认证说明](https://playwright.dev/python/docs/auth)：独立上下文与本地认证状态，禁止提交登录状态。
 - [susu5/tencent-sheet-images 技术参考](https://github.com/susu5/tencent-sheet-images/blob/main/references/xlsx_image_format.md)：仅参考腾讯导出布局及 ZIP/XML 路线；未复制第三方实现，也未将其说明视为本项目实测。
+
+## 2026-12-09 飞书附件入口验证
+
+开发目录：E:/Sync_Active/90_Developing...-Casmart-automatic-approve；分支 codex/feishu-attachments。Windows，Python 3.12.15（reimbursement_auto）、Node.js 24.22.3、Playwright 1.62.1；浏览器使用现有 .local/pw-browsers 的独立 Chromium。未读取旧 .feishu-edge-profile。
+
+### 合成验证
+
+- Python 回归：发现 138 项，111 项通过，27 项需显式启用的送审/删除/签收浏览器场景跳过。输出 Ran 138 tests in 1.662s / OK (skipped=27)。
+- Node / Chromium 共 13 项不同用例通过：飞书 4 项、供应商及选区 6 项、腾讯发票直链 1 项、腾讯下载控件 1 项、自动选区 1 项。最后针对受影响文件的 11 项全部通过，输出 tests 11 / pass 11 / fail 0；其余两项在首轮通过。
+- 飞书完整合成路径：HTML 选区 → 坐标核对 → 浏览器正常 Fetch → snapshot → Python 分类，保存 3 张 PNG、1 份 PDF，supplier 正确、无缺项，输出文件与来源字节逐一一致。
+- PDF 预览返回登录 HTML 时不保存，清除该失败预览资源后，唯一同名 PDF 仍可由浏览器下载或本地补齐。重名和多个下载控件跳过；夹具中删除按钮点击数为 0。
+- 主菜单验证知识库链接的 sheet 查询参数原样传入独立飞书脚本。无效链接退出码为 2。代码语法及 git diff --check 通过。
+- 既有 Node 测试使用环境变量 PYTHON 选择解释器；首次未指定时两项因 WindowsApps 别名返回 9009，指定真实 Python 后通过。飞书落盘夹具补齐与生产相同的 --supplier-column K 后通过。
+
+复现时先激活 reimbursement_auto，设置 PLAYWRIGHT_BROWSERS_PATH 为项目 .local/pw-browsers，PYTHON 与 TEST_PYTHON 为该环境的 python.exe，再运行：
+
+~~~powershell
+python -B -m unittest discover -s tests -v
+node --test browser/feishu.test.mjs browser/selection_download.test.mjs browser/selection_metadata.test.mjs browser/auto_selection.test.mjs tests/selection_invoices.test.mjs
+~~~
+
+### 真实腾讯导出验证
+
+本轮未执行；上述腾讯验证仅为合成回归。
+
+### 线上授权验证
+
+用户提供真实飞书知识库表格链接和界面截图，确认附件列仍为 T/U/V/W。独立浏览器访问后转到 accounts.doubao.com 登录页，自动审批拒绝访问该独立认证来源，未继续登录或下载。用户随后明确反馈“已经我自己测试过了，可以用，暂时不用验证了”，按要求停止线上验证。用户自行测试可用与本轮自动合成验证分开记录；未报告真实附件覆盖率或原图质量核验结果。
+
+操作说明与官方依据见 [飞书附件说明](FEISHU_ATTACHMENTS.md)。
