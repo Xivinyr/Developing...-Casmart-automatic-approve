@@ -98,6 +98,27 @@ if (mode === 'next-page') {
     document.querySelector('.btn-next').onclick = () => showPage(2);
     showPage(1);
 }
+
+if (mode === 'async-filter-bootstrap' || mode === 'async-receipt-frame') {
+    document.querySelector('main').innerHTML = '<section id="filters"></section><section id="entries"></section>';
+    window.bootstrap = () => {
+        document.querySelector('#filters').innerHTML = '<input id="supplier-filter" value=""><select id="group-filter"><option value="all">全部</option></select>';
+        if (mode === 'async-receipt-frame') {
+            const frame = document.createElement('iframe');
+            frame.srcdoc = '<button onclick="parent.openReceipt(\'' + first + '\')">签收</button>';
+            document.querySelector('#entries').append(frame);
+        } else {
+            document.querySelector('#entries').innerHTML = button(first);
+        }
+    };
+    setTimeout(() => window.bootstrap(), 700);
+}
+if (mode === 'async-filter-default') {
+    const filter = document.createElement('input');
+    filter.id = 'supplier-filter';
+    document.querySelector('main').prepend(filter);
+    setTimeout(() => filter.value = '合成默认筛选', 600);
+}
 function openReceipt(supplier) {
     events.push(['open', supplier]);
     const box = document.createElement('div');
@@ -178,6 +199,13 @@ function openReceipt(supplier) {
 class FixtureBrowser(receipt.ReceiptBrowser):
     def guard(self):
         self.guard_receipt()
+
+    def enter(self, path):
+        self.driver.switch_to.default_content()
+        for index in path:
+            frames = self.driver.find_elements("css selector", "iframe,frame")
+            self.driver.switch_to.frame(frames[index])
+            assert self.driver.execute_script("return location.origin") == "null"
 
     def guard_receipt(self):
         assert self.driver.current_url.startswith("data:text/html;")
@@ -271,6 +299,34 @@ class ReceiptBrowserTests(unittest.TestCase):
         with redirect_stdout(StringIO()), patch.object(
                 browser, "table_rows", side_effect=AssertionError("无需解析合并行的商品列")):
             self.execute(browser, consent=lambda *_: False)
+        self.assertEqual(self.events(), [["open", SUPPLIER]])
+
+    def test_initial_scope_can_finish_async_filter_controls_and_defaults(self):
+        for mode in ("async-filter-bootstrap", "async-filter-default"):
+            with self.subTest(mode=mode), redirect_stdout(StringIO()):
+                browser = self.start(mode)
+                self.execute(browser, consent=lambda *_: False)
+                self.assertEqual(self.events(), [["open", SUPPLIER]])
+
+    def test_initially_blank_page_can_load_receipt_iframe(self):
+        browser = self.start("async-receipt-frame")
+        with redirect_stdout(StringIO()):
+            self.execute(browser, consent=lambda *_: False)
+        self.assertEqual(self.events(), [["open", SUPPLIER]])
+
+    def test_changed_filter_after_entry_is_ready_stops_before_click(self):
+        browser = self.start("async-filter-bootstrap")
+        entry = browser.first_entry()
+        self.driver.execute_script("document.querySelector('#supplier-filter').value = '另一个筛选'")
+        with self.assertRaisesRegex(ReceiptStopped, "范围发生变化"):
+            browser.open_receipt(entry)
+        self.assertEqual(self.events(), [])
+
+    def test_unrelated_frame_does_not_change_root_receipt_scope(self):
+        browser = self.start("single")
+        entry = browser.first_entry()
+        self.driver.execute_script("const f=document.createElement('iframe'); f.srcdoc='<p>合成辅助区域</p>'; document.body.append(f)")
+        browser.open_receipt(entry)
         self.assertEqual(self.events(), [["open", SUPPLIER]])
 
     def test_supplier_only_form_collects_all_its_manifest_records(self):

@@ -213,6 +213,8 @@ class ReceiptPageWaitTests(unittest.TestCase):
 
     def page(self, read):
         browser = receipt.ReceiptBrowser.__new__(receipt.ReceiptBrowser)
+        browser.scope = None
+        self.browser = browser
         clock = [0.0]
         browser.read_page_once = lambda: read(clock[0])
 
@@ -235,6 +237,15 @@ class ReceiptPageWaitTests(unittest.TestCase):
         result, elapsed = self.page(lambda now: empty if now < 0.5 else ready)
         self.assertIs(result, ready)
         self.assertGreaterEqual(elapsed, 1.5)
+
+    def test_initial_scope_change_restarts_stability_before_locking(self):
+        rows = ((web_row(SUPPLIER), object()),)
+        initial = receipt.ReceiptPage(rows, None, "", ("row",), (("initial-filter",), ()))
+        ready = receipt.ReceiptPage(rows, None, "", ("row",), (("ready-filter",), ()))
+        result, elapsed = self.page(lambda now: initial if now < 0.75 else ready)
+        self.assertIs(result, ready)
+        self.assertGreaterEqual(elapsed, 1.75)
+        self.assertEqual(self.browser.scope, ready.scope)
 
     def test_stable_empty_receipt_page_can_continue_to_later_pages(self):
         empty = Page((), None, "", ())

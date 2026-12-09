@@ -1,7 +1,7 @@
 """先打开签收入口，再按表单供应商汇总清单中的商品附件。"""
 import argparse
 from pathlib import Path
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import re
 import sys
 import time
@@ -130,6 +130,12 @@ def upload_groups(slots, files):
     return groups
 
 
+@dataclass(frozen=True)
+class ReceiptPage(Page):
+    # 将本次读取的范围与页面内容一起等待稳定，避免提前锁住未完成初始化的控件。
+    scope: tuple = ()
+
+
 class ReceiptBrowser(OrderListBrowser):
     """直接定位签收入口，进入表单后读取供应商。"""
     row_labels = ROW_LABELS
@@ -172,10 +178,12 @@ class ReceiptBrowser(OrderListBrowser):
         if len(candidates) > 1:
             raise ReceiptStopped("多个页面区域都有签收入口或分页，请先核对。")
         path, page = candidates[0] if candidates else ((), Page((), None, "", ()))
-        scope = tuple(scopes), path
+        # 只核对签收列表及其祖先页面；无关辅助 iframe 的出现不改变签收范围。
+        relevant = tuple((context, state) for context, state in scopes
+                         if path[:len(context)] == context)
+        scope = relevant, path
         if self.scope is not None and scope != self.scope:
             raise ReceiptStopped("筛选或分页范围发生变化，请重新运行签收。")
-        self.scope = scope
         self.enter(path)
         if not page.pager and self.driver.execute_script(r"""
             return [...document.querySelectorAll('button,a,[role=button]')].some(element =>
@@ -183,7 +191,7 @@ class ReceiptBrowser(OrderListBrowser):
                 ['上一页','下一页','上页','下页'].includes(element.innerText.replace(/\s/g, '')));
         """):
             raise ReceiptStopped("分页控件无法识别，请先核对列表。")
-        return page
+        return ReceiptPage(page.rows, page.pager, page.marker, page.rendered, scope)
 
     def page(self, changed=None):
         previous, since = None, None
@@ -194,12 +202,18 @@ class ReceiptBrowser(OrderListBrowser):
             if current is None or changed is not None and not changed(current):
                 previous, since = None, None
                 return False
-            key = current.content, current.marker, current.rendered
+            scope = getattr(current, "scope", None)
+            key = scope, current.content, current.marker, current.rendered
             now = time.monotonic()
             if key != previous:
                 previous, since = key, now
             seconds = RECEIPT_LIST_STABLE_SECONDS if current.rows else RECEIPT_EMPTY_RECHECK_SECONDS
-            return current if now - since >= seconds else False
+            if now - since < seconds:
+                return False
+            # 初始加载允许控件、默认值和列表所在 iframe 完成渲染；稳定后才锁定范围。
+            if scope is not None:
+                self.scope = scope
+            return current
 
         return self.wait(stable, "签收入口或分页未稳定，请核对页面加载状态。")
 

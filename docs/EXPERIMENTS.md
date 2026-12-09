@@ -161,3 +161,36 @@ python -B -m unittest discover -s tests -p test_order_receipt_browser.py -v
 ### 线上授权验证
 
 本轮未操作真实采购单据。用户截图作为缺陷线索；修复后的真实签收仍待本人重新启动 E 盘任务验证。已有输出清单及附件未改写，上传和最终签收继续保留原有人工确认。
+
+
+## 2026-12-09 22:37 签收初始化范围误判修复
+
+分支 codex/fix-receipt-scope-loading。用户反馈上一轮启动异常修复后，继续在查找签收入口时报告“筛选或分页范围发生变化”。
+
+### 合成验证
+
+- 已定位范围在 read_page_once 第一次读取时即被锁定，早于筛选控件、默认值和列表 iframe 完成初始化；同时范围包含所有可见 iframe，辅助区域出现也会误判。
+- 新增 3 项定向 Edge 测试（其中 1 项含两个子场景），在修复前复现 4 个相同报错：初始筛选控件异步生成、默认值回填、签收 iframe 延迟出现、根页面上新增无关辅助 iframe。
+- 修复后，ReceiptPage 将本次范围和页面内容一起等待稳定，再建立初始基线；初始化范围变动会重启稳定计时。范围只核对签收列表及其祖先页面。基线锁定后，筛选变化仍会在点击前停止，原入口位置/内容复核保留。
+- 定向验证 7 项通过，含 3 项页面等待常规测试和 4 项浏览器用例。新增默认运行的用例验证范围变化会重新计时并锁定最终范围。
+- 常规回归：发现 147 项，115 项通过、32 项需显式启用的浏览器用例跳过。实际输出 Ran 147 tests in 1.308s / OK (skipped=32)。
+- 完整断网 Edge 签收回归：16 项全部通过，Ran 16 tests in 98.187s / OK。包括新初始化场景、真正改变筛选后零点击、截图式合并行签收入口、分页、材料汇总、上传反馈、供应商变化、取消和不明确回执不重试。
+- git diff --check 通过；order_list.py、songshen.py 和已有批次文件未修改。
+
+环境：Windows，Python 3.12.15（reimbursement_auto），Edge / msedgedriver 158.0.4370.61。浏览器使用 data: 和 srcdoc 合成页面并显式断网。生产代码的 Casmart 同源及窗口检查保留；测试子类仅为本地夹具允许 null origin。
+
+复现命令：
+~~~powershell
+python -B -m unittest discover -s tests -q
+$env:CASMART_RECEIPT_BROWSER_TEST = '1'
+$env:CASMART_TEST_EDGEDRIVER = '本机匹配 Edge 的 msedgedriver.exe 路径'
+python -B -m unittest discover -s tests -p test_order_receipt_browser.py -v
+~~~
+
+### 真实腾讯导出验证
+
+本轮未执行。
+
+### 线上授权验证
+
+本轮未操作真实网页、上传材料或签收，用户截图作为缺陷线索。真实环境需本人结束旧任务后从 E 盘主菜单重新运行采购单据签收；继续使用已有分类批次即可。
