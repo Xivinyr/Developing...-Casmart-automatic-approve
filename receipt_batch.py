@@ -6,6 +6,21 @@ from order_list import product_key
 from receipt_materials import build_supplier_plan, record_supplier
 
 
+# 签收仅忽略分页位置输入框；筛选、排序和每页条数仍参与范围核对。
+READ_RECEIPT_SCOPE = r"""
+const address = new URL(location.href);
+for (const key of ['page','pageNo','pageNum','currentPage']) address.searchParams.delete(key);
+return [address.href,
+    [...document.querySelectorAll('input,select,textarea')]
+        .filter(e => !e.closest('table,.el-table,.ant-table,.el-pagination__jump,' +
+            '.ant-pagination-options-quick-jumper,.layui-laypage-skip') &&
+            !['hidden','password','button','submit'].includes(e.type))
+        .map(e => [e.id,e.name,e.type,e.value,e.checked]),
+    [...document.querySelectorAll('th.ascending,th.descending,th[aria-sort]')]
+        .map(e => [e.innerText,e.className,e.getAttribute('aria-sort')])];
+"""
+
+
 # 原生商品明细取可见名称；兼容带明确商品列的普通表格，不按整页文字猜商品。
 READ_DETAIL_TABLES = r"""
 const root = arguments[0], labels = arguments[1], supplierLabels = arguments[2];

@@ -13,14 +13,15 @@ from selenium import webdriver
 from selenium.webdriver.edge.service import Service
 import order_receipt as receipt
 from receipt_materials import ReceiptStopped, load_manifest
+from order_list import READ_SCOPE
 from test_order_receipt_browser import FixtureBrowser
 from test_casmart_uploads import HOOK, NATIVE_HTML, SUPPLIER, image_plan
 
 
-BATCH_HTML = r"""<!doctype html><meta charset="utf-8"><main></main><script>
+BATCH_HTML = r"""<!doctype html><meta charset="utf-8"><input id="batch-filter" value=""><main></main><script>
 window.events=[];window.page=1;
 function renderList(page=1) {
-    location.hash='list';window.page=page;
+    location.hash='list';window.page=page;events.push(['list-page',page]);
     const pending=bills.filter(b=>!b.signed);
     const pages=window.emptyMode ? 3 : Math.max(1,Math.ceil(pending.length/2));
     const shown=window.emptyMode && page<3 ? [] : pending.slice((page-1)*2,page*2);
@@ -30,7 +31,10 @@ function renderList(page=1) {
         '<div class="layui-laypage"><button class="layui-laypage-prev" '+(page===1?'disabled':'')+
         ' onclick="renderList(page-1)">上一页</button><span class="layui-laypage-curr">'+page+
         '</span><button class="layui-laypage-next" '+(page===pages?'disabled':'')+
-        ' onclick="renderList(page+1)">下一页</button></div>';
+        ' onclick="renderList(page+1)">下一页</button>'+
+        '<span class="layui-laypage-skip">到第<input id="page-jump" type="text" value="'+page+'">页</span>'+
+        '<span class="layui-laypage-limits"><select id="batch-page-size"><option value="20">20条/页</option>'+
+        '<option value="40">40条/页</option></select></span></div>';
 }
 function openBill(id) {
     window.currentBill=bills.find(b=>b.id===id);events.push(['open-bill',id]);
@@ -116,6 +120,9 @@ class BatchBrowserTests(unittest.TestCase):
         names=[e[1][0] for e in self.events('image-upload')]
         expected=[Path(f['path']).name for row in self.report['records'] for f in row['files']]
         self.assertCountEqual(names,expected)
+        trace=self.driver.execute_script('return events')
+        first_open=next(i for i,event in enumerate(trace) if event[0]=='open-bill')
+        self.assertFalse(any(event==['list-page',2] for event in trace[:first_open]))
 
     def test_later_bill_cannot_reuse_completed_product_materials(self):
         browser=self.start([self.bill('A',[self.products[0]]),self.bill('duplicate',[self.products[0]])])
@@ -145,6 +152,38 @@ class BatchBrowserTests(unittest.TestCase):
         self.assertEqual(self.run_batch(browser),0)
         self.assertEqual(self.events('open-bill'),[])
         self.assertEqual(self.driver.execute_script('return window.page'),2)
+
+    def test_current_page_checked_before_layui_jump_updates_on_next_page(self):
+        browser=self.start([self.bill('foreign1',['无关商品1']),self.bill('foreign2',['无关商品2']),
+                            self.bill('A',[self.products[0]]),self.bill('B',[self.products[1]])])
+        self.assertEqual(self.run_batch(browser),2)
+        self.assertEqual([e[1] for e in self.events('open-bill')],['foreign1','foreign2','A','B'])
+        self.assertEqual([e[1] for e in self.events('bill-final')],['A','B'])
+        trace=self.driver.execute_script('return events')
+        next_index=trace.index(['list-page',2])
+        self.assertLess(trace.index(['open-bill','foreign1']),next_index)
+        self.assertLess(trace.index(['open-bill','foreign2']),next_index)
+
+    def test_layui_jump_input_changes_are_not_filter_changes(self):
+        browser=self.start([self.bill('A',[self.products[0]])])
+        initial=browser.page()
+        old_scope=self.driver.execute_script(READ_SCOPE)
+        self.driver.execute_script("document.querySelector('#page-jump').value='2'")
+        self.assertNotEqual(old_scope,self.driver.execute_script(READ_SCOPE))
+        self.assertEqual(browser.page().scope,initial.scope)
+        entry=browser.next_entry(set())
+        browser.open_receipt(entry)
+        self.assertEqual([e[1] for e in self.events('open-bill')],['A'])
+
+    def test_real_filter_and_page_size_changes_still_stop_before_opening(self):
+        for selector,value in (('#batch-filter','其他供应商'),('#batch-page-size','40')):
+            with self.subTest(selector=selector):
+                browser=self.start([self.bill('A',[self.products[0]])])
+                entry=browser.next_entry(set())
+                self.driver.execute_script('document.querySelector(arguments[0]).value=arguments[1]',selector,value)
+                with self.assertRaisesRegex(ReceiptStopped,'范围发生变化'):
+                    browser.open_receipt(entry)
+                self.assertEqual(self.events('open-bill'),[])
 
 
 if __name__=='__main__':

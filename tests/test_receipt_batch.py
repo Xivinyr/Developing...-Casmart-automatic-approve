@@ -52,7 +52,7 @@ class BatchTests(unittest.TestCase):
     def test_skips_foreign_bill_and_signs_two_same_supplier_bills_after_rescan(self):
         a,b,c=entry(1),entry(2),entry(3,page=2)
         browser=Mock()
-        browser.scan.side_effect=[(a,b,c),(a,b,c),(a,replace(c,page=1,position=2)),(a,)]
+        browser.next_entry.side_effect=[a,b,replace(c,page=1,position=2),None]
         browser.inspect_details.side_effect=[(OTHER_SUPPLIER,('无关商品',)),(SUPPLIER,(PRODUCT,)),(SUPPLIER,(OTHER,))]
         browser.finish.return_value=True
         with redirect_stdout(StringIO()),patch('builtins.input',side_effect=AssertionError('不再人工确认')):
@@ -66,28 +66,30 @@ class BatchTests(unittest.TestCase):
 
     def test_successful_entry_is_not_reclicked_if_stale_list_still_shows_it(self):
         a=entry(1);browser=Mock()
-        browser.scan.side_effect=[(a,),(replace(a,page=2,position=4),)]
+        browser.next_entry.side_effect=[a,None]
         browser.inspect_details.return_value=(SUPPLIER,(PRODUCT,))
         with redirect_stdout(StringIO()):
             self.assertEqual(receipt.run_receipt(browser,self.path,self.report),1)
         browser.finish.assert_called_once();browser.upload.assert_called_once()
 
     def test_unknown_result_stops_without_navigating_or_retrying(self):
-        browser=Mock();browser.scan.return_value=(entry(1),)
+        browser=Mock();browser.next_entry.return_value=entry(1)
         browser.inspect_details.return_value=(SUPPLIER,(PRODUCT,))
         browser.finish.side_effect=ReceiptStopped('未看到明确的签收成功提示')
         with redirect_stdout(StringIO()),self.assertRaisesRegex(ReceiptStopped,'未看到明确'):
             receipt.run_receipt(browser,self.path,self.report)
         browser.return_to_list.assert_not_called();browser.finish.assert_called_once()
 
-    def test_duplicate_entries_stop_before_opening(self):
-        browser=Mock();browser.scan.return_value=(entry(1),entry(1,position=2))
-        with redirect_stdout(StringIO()),self.assertRaisesRegex(ReceiptStopped,'重复签收入口'):
+    def test_repeated_entry_from_scheduler_is_not_reopened(self):
+        browser=Mock();browser.next_entry.side_effect=[entry(1),entry(1)]
+        browser.inspect_details.return_value=(OTHER_SUPPLIER,('无关商品',))
+        with redirect_stdout(StringIO()),self.assertRaisesRegex(ReceiptStopped,'重复选中'):
             receipt.run_receipt(browser,self.path,self.report)
-        browser.open_receipt.assert_not_called()
+        browser.open_receipt.assert_called_once()
+        browser.upload.assert_not_called()
 
     def test_empty_scan_exits_without_business_actions(self):
-        browser=Mock();browser.scan.return_value=()
+        browser=Mock();browser.next_entry.return_value=None
         with redirect_stdout(StringIO()):
             self.assertEqual(receipt.run_receipt(browser,self.path,self.report),0)
         browser.open_receipt.assert_not_called();browser.upload.assert_not_called();browser.finish.assert_not_called()
@@ -125,6 +127,51 @@ class PaginationTests(unittest.TestCase):
         browser=Mock();browser.first_page.return_value=self.page(1);browser.move.return_value=None
         self.assertEqual(receipt.ReceiptBrowser.scan(browser),())
         browser.move.assert_called_once()
+
+
+class CurrentPageTests(unittest.TestCase):
+    def page(self, number, rows=()):
+        return Page(tuple((row,object()) for row in rows),object(),str(number),())
+
+    def test_current_page_entry_is_returned_before_any_next_page_read(self):
+        browser=Mock();row=entry(1)
+        browser.first_page.return_value=self.page(1,[row,entry(2)])
+        browser.move.side_effect=AssertionError('尚未处理本页，不应翻页')
+        with redirect_stdout(StringIO()):
+            selected=receipt.ReceiptBrowser.next_entry(browser,set())
+        self.assertEqual(selected,row)
+        browser.move.assert_not_called()
+
+    def test_only_after_current_page_entries_visited_can_next_page_be_read(self):
+        browser=Mock();old,new=entry(1),entry(2)
+        browser.first_page.return_value=self.page(1,[old])
+        browser.move.side_effect=[self.page(2,[new])]
+        with redirect_stdout(StringIO()):
+            selected=receipt.ReceiptBrowser.next_entry(browser,{old.fingerprint})
+        self.assertEqual(selected.page,2);self.assertEqual(selected.fingerprint,new.fingerprint)
+        browser.move.assert_called_once()
+
+    def test_visited_nonempty_pages_do_not_hide_later_unvisited_entries(self):
+        browser=Mock();a,b,c=entry(1),entry(2),entry(3)
+        browser.first_page.return_value=self.page(1,[a])
+        browser.move.side_effect=[self.page(2,[b]),self.page(3,[c])]
+        with redirect_stdout(StringIO()):
+            selected=receipt.ReceiptBrowser.next_entry(browser,{a.fingerprint,b.fingerprint})
+        self.assertEqual(selected.page,3);self.assertEqual(selected.fingerprint,c.fingerprint)
+        self.assertEqual(browser.move.call_count,2)
+
+    def test_two_empty_pages_stop_finder_before_third_page(self):
+        browser=Mock();browser.first_page.return_value=self.page(1)
+        browser.move.side_effect=[self.page(2),self.page(3,[entry(3)])]
+        with redirect_stdout(StringIO()):
+            self.assertIsNone(receipt.ReceiptBrowser.next_entry(browser,set()))
+        browser.move.assert_called_once()
+
+    def test_duplicate_entries_on_current_page_stop_before_next_page_or_click(self):
+        browser=Mock();browser.first_page.return_value=self.page(1,[entry(1),entry(1)])
+        with self.assertRaisesRegex(ReceiptStopped,'重复签收入口'):
+            receipt.ReceiptBrowser.next_entry(browser,set())
+        browser.move.assert_not_called()
 
 
 if __name__=='__main__':

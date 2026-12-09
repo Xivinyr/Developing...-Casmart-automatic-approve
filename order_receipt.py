@@ -15,12 +15,12 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
 import songshen as shared
-from order_list import (MAX_SCAN_PAGES, LOADING, PAGERS, READ_SCOPE, Order, Page, OrderListBrowser,
+from order_list import (MAX_SCAN_PAGES, LOADING, PAGERS, Order, Page, OrderListBrowser,
                         OrderListStopped, PROJECT, PRODUCT_COLUMNS, SUPPLIER_HEADERS, product_key)
 from attachments.suppliers import enrich_manifest
 from receipt_uploads import READ_CASMART_IMAGE_FORM, image_gallery, image_receipts_match
 from receipt_workflow import READ_WORKFLOW
-from receipt_batch import READ_ENTRY, READ_DETAIL_TABLES, match_batch_plan
+from receipt_batch import READ_ENTRY, READ_DETAIL_TABLES, READ_RECEIPT_SCOPE, match_batch_plan
 from receipt_materials import (REQUIRED, ReceiptStopped, accepts_file, build_plan,
                               catalog, load_manifest, record_supplier)
 
@@ -165,7 +165,7 @@ class ReceiptBrowser(OrderListBrowser):
             if (driver.execute_script("return document.readyState") != "complete"
                     or shared.find_visible_elements(driver, By.CSS_SELECTOR, LOADING)):
                 return None
-            scopes.append((path, driver.execute_script(READ_SCOPE)))
+            scopes.append((path, driver.execute_script(READ_RECEIPT_SCOPE)))
             buttons = self.actions(driver.find_element(By.TAG_NAME, "body"), self.row_labels)
             pagers = shared.find_visible_elements(driver, By.CSS_SELECTOR, PAGERS)
             if len(pagers) > 1:
@@ -250,15 +250,37 @@ class ReceiptBrowser(OrderListBrowser):
             page = next_page
         raise ReceiptStopped("超过扫描页数，未确认全部签收入口。")
 
-    def first_entry(self):
+    def next_entry(self, visited):
+        """发现当前页首个未核对入口就返回，只有本页检查完才访问下一页。"""
+        self.guard()
+        self.require_no_dialog()
         page = self.first_page()
+        seen, empty_pages = set(), 0
         for number in range(1, MAX_SCAN_PAGES + 1):
-            if page.rows:
-                return replace(page.rows[0][0], page=number, position=1)
-            page = self.move("next", page)
-            if page is None:
+            key = ("marker", page.marker) if page.marker else ("content", page.content)
+            if key in seen:
+                raise ReceiptStopped("签收分页内容重复，无法确认完整范围。")
+            seen.add(key)
+            fingerprints = [order.fingerprint for order, _button in page.rows]
+            if len(set(fingerprints)) != len(fingerprints):
+                raise ReceiptStopped("有无法区分的重复签收入口，请先核对列表。")
+            for position, (order, _button) in enumerate(page.rows, 1):
+                if order.fingerprint not in visited:
+                    print(f"第 {number} 页发现待核对的签收条目，先处理当前页。", flush=True)
+                    return replace(order, page=number, position=position)
+            empty_pages = 0 if page.rows else empty_pages + 1
+            if empty_pages >= 2:
                 return None
-        raise ReceiptStopped("超过扫描页数，未确认可用的签收入口。")
+            # 有入口但已逐一跳过/签收的页面也须继续查后页，不重新打开旧入口。
+            next_page = self.move("next", page)
+            if next_page is None:
+                return None
+            print(f"第 {number} 页已检查完，继续检查下一页。", flush=True)
+            page = next_page
+        raise ReceiptStopped("超过扫描页数，未确认其余签收入口。")
+
+    def first_entry(self):
+        return self.next_entry(set())
 
     def guard_receipt(self):
         d = self.driver
@@ -581,19 +603,16 @@ def show_plan(plan):
 
 
 def run_receipt(browser, manifest, report):
-    """每次只处理一张已完整匹配的单据，成功后重新扫描全部分页。"""
+    """每次先处理当前页的一张单据，当前页查完才寻找后续分页。"""
     visited, used = set(), set()
     completed, skipped = 0, 0
     while True:
-        entries = browser.scan()
-        fresh = [entry for entry in entries if entry.fingerprint not in visited]
-        if not fresh:
+        entry = browser.next_entry(visited)
+        if entry is None:
             print(f"本次检查结束：签收成功 {completed} 单，跳过 {skipped} 单，没有其余匹配的待签收条目。")
             return completed
-        fingerprints = [entry.fingerprint for entry in entries]
-        if len(set(fingerprints)) != len(fingerprints):
-            raise ReceiptStopped("有无法区分的重复签收入口，请先核对列表。")
-        entry = fresh[0]
+        if entry.fingerprint in visited:
+            raise ReceiptStopped("签收入口在检查后仍被重复选中，停止以免重复上传。")
         visited.add(entry.fingerprint)
         browser.open_receipt(entry)
         supplier, products = browser.inspect_details()

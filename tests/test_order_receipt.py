@@ -161,7 +161,7 @@ class ReceiptTests(unittest.TestCase):
 
     def test_layout_preflight_failure_stops_before_upload_or_confirmation(self):
         browser=Mock()
-        browser.scan.side_effect=[(web_row(SUPPLIER),),()]
+        browser.next_entry.side_effect=[web_row(SUPPLIER),None]
         browser.inspect_details.return_value=(SUPPLIER,(PRODUCT,OTHER))
         for record in self.report["records"]:
             record["supplier"]=SUPPLIER
@@ -199,7 +199,7 @@ class ReceiptTests(unittest.TestCase):
 
     def test_uploads_and_signs_matching_order_without_terminal_confirmation(self):
         browser=Mock()
-        browser.scan.side_effect=[(web_row(SUPPLIER),),()]
+        browser.next_entry.side_effect=[web_row(SUPPLIER),None]
         browser.inspect_details.return_value=(SUPPLIER,(PRODUCT,OTHER))
         for record in self.report["records"]:
             record["supplier"]=SUPPLIER

@@ -245,7 +245,7 @@ class ReceiptBrowserTests(unittest.TestCase):
 
     def execute(self, browser):
         entry = browser.first_entry()
-        with patch.object(browser, "scan", side_effect=[(entry,), ()]), patch.object(browser, "return_to_list"):
+        with patch.object(browser, "next_entry", side_effect=[entry, None]), patch.object(browser, "return_to_list"):
             return receipt.run_receipt(browser, self.manifest, self.report)
 
     def test_upload_all_and_confirm_same_order_for_single_and_split_forms(self):
