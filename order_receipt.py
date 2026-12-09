@@ -1,10 +1,12 @@
 """先打开签收入口，再按表单供应商汇总清单中的商品附件。"""
 import argparse
+from pathlib import Path
 from dataclasses import replace
 import re
 import sys
 import time
 import tkinter as tk
+import traceback
 from tkinter import filedialog
 from urllib.parse import urlsplit
 
@@ -23,6 +25,9 @@ from receipt_materials import (REQUIRED, ReceiptStopped, accepts_file, build_pla
 ROW_LABELS = frozenset({"签收", "签收单据", "订单签收"})
 FINAL_LABELS = ("签收", "确认签收", "提交签收")
 UPLOAD_WAIT = 90
+# 签收独立等待列表异步渲染，不依赖自动送审模块的空页处理参数。
+RECEIPT_LIST_STABLE_SECONDS = 1.0
+RECEIPT_EMPTY_RECHECK_SECONDS = 3.0
 
 # 仅从有明确签收操作的可见表单读取上传状态。file input 本身可以由上传组件隐藏。
 READ_RECEIPT_FORM = r"""
@@ -193,7 +198,7 @@ class ReceiptBrowser(OrderListBrowser):
             now = time.monotonic()
             if key != previous:
                 previous, since = key, now
-            seconds = shared.APPROVAL_LIST_STABLE_SECONDS if current.rows else shared.APPROVAL_EMPTY_RECHECK_SECONDS
+            seconds = RECEIPT_LIST_STABLE_SECONDS if current.rows else RECEIPT_EMPTY_RECHECK_SECONDS
             return current if now - since >= seconds else False
 
         return self.wait(stable, "签收入口或分页未稳定，请核对页面加载状态。")
@@ -464,7 +469,13 @@ def main(argv=None):
         print(f"签收任务停止：{exc}")
         return 2
     except (Exception, KeyboardInterrupt) as exc:
-        print(f"签收任务停止（{type(exc).__name__}）。请核对页面和已上传附件，勿重复提交。")
+        # 仅输出源码文件、行号和安全的属性名，不输出 URL、页面正文或原始异常消息。
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        details = f"{type(exc).__name__}，{Path(frame.filename).name} 第 {frame.lineno} 行"
+        attribute = getattr(exc, "name", None)
+        if isinstance(exc, AttributeError) and isinstance(attribute, str) and re.fullmatch(r"[A-Za-z_]\w{0,63}", attribute):
+            details += f"，属性 {attribute}"
+        print(f"签收任务停止（{details}）。请核对页面和已上传附件，勿重复提交。")
         return 2
     finally:
         if args.wait_on_exit:

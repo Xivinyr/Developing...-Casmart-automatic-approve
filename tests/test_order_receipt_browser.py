@@ -64,6 +64,18 @@ if (['order-sections', 'mixed-headers', 'section-action'].includes(mode)) {
         document.querySelector('tbody tr td').insertAdjacentHTML('beforeend', button(first));
     }
 }
+if (mode === 'screenshot-merged-rows') {
+    document.querySelector('main').innerHTML =
+        '<table style="width:100%"><thead><tr><td>全选</td><th>商品信息</th><th>订单金额</th>' +
+        '<th>订单归属</th><th>供应商</th><th>操作</th></tr></thead><tbody>' +
+        '<tr><td colspan="7">线下单号：合成示例　日期：合成日期　待签收</td></tr>' +
+        '<tr><td><input type="checkbox"></td><td><a>合成商品</a><br>货号：合成货号</td>' +
+        '<td rowspan="3">合成金额</td><td rowspan="3">合成课题组</td>' +
+        '<td rowspan="3">' + first + '</td><td rowspan="3"><a href="#" onclick="openReceipt(\'' +
+        first + '\');return false">签收</a><br><a>查看详情</a></td></tr>' +
+        '<tr><td></td><td><a>另一个商品</a><br>品牌：合成品牌</td></tr>' +
+        '<tr><td></td><td><a>第三商品</a><br>规格：合成规格</td></tr></tbody></table>';
+}
 if (mode === 'button-only' || mode === 'supplier-only' || mode === 'delayed') {
     document.querySelector('main').innerHTML = '<div><button disabled>签收</button>' +
         (mode === 'delayed' ? '' : button(first)) + '</div>';
@@ -253,6 +265,13 @@ class ReceiptBrowserTests(unittest.TestCase):
                 self.assertEqual(self.events()[-1], ["finish", SUPPLIER])
                 uploaded = [name for event in self.events() if event[0] == "upload" for name in event[2]]
                 self.assertCountEqual(uploaded, self.plan.names)
+
+    def test_screenshot_style_merged_rows_open_visible_receipt_link(self):
+        browser = self.start("screenshot-merged-rows")
+        with redirect_stdout(StringIO()), patch.object(
+                browser, "table_rows", side_effect=AssertionError("无需解析合并行的商品列")):
+            self.execute(browser, consent=lambda *_: False)
+        self.assertEqual(self.events(), [["open", SUPPLIER]])
 
     def test_supplier_only_form_collects_all_its_manifest_records(self):
         with redirect_stdout(StringIO()):

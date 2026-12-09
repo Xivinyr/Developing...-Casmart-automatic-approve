@@ -129,3 +129,35 @@ node --test browser/feishu.test.mjs browser/selection_download.test.mjs browser/
 ### 线上授权验证
 
 本轮未执行真实飞书复制下载或采购签收。下次需结束旧飞书下载任务，重新启动 E 盘入口并复制 K 到 W。
+
+
+## 2026-12-09 22:27 采购签收启动异常修复
+
+分支 codex/fix-receipt-button-startup，继续使用 E 盘开发副本。用户截图显示登录并进入列表后，终端报告“正在查找可用的签收按钮”，随后因 AttributeError 停止；网页仍显示签收链接。
+
+### 合成验证
+
+- 先新增两个默认运行的页面等待测试，修复前均复现相同异常：songshen 模块没有 APPROVAL_EMPTY_RECHECK_SECONDS，位置 order_receipt.py 的空列表等待路径。列表暂时无按钮时立即失败，未进入等待签收按钮出现的过程。
+- 签收改用自身的 RECEIPT_LIST_STABLE_SECONDS=1.0 和 RECEIPT_EMPTY_RECHECK_SECONDS=3.0，避免依赖送审模块已移除的参数。保留送审首个无按钮页停止的规则；songshen.py 未修改。
+- 常规回归：发现 142 项，114 项通过、28 项需显式启用的浏览器场景跳过。输出 Ran 142 tests in 1.471s / OK (skipped=28)。
+- 断网 Edge 签收回归：12 项全部通过，输出 Ran 12 tests in 91.224s / OK。包括截图式订单抬头、三行商品及纵向合并的金额/归属/供应商/操作列，实际点击“签收”链接后进入表单；该截图式场景在上传前取消，事件只有打开。
+- 原有按钮延迟出现、后一页才有签收入口、合并表格、同供应商全部材料汇总、单区及分类上传、供应商变化、上传失败、取消和不明确回执不重试均通过。
+- 新增异常定位测试确认提示包含源文件、行号和安全属性名，不包含原始异常的私有消息。git diff --check 通过。
+
+环境：Windows，reimbursement_auto 的 Python 3.12.15，Edge / msedgedriver 158.0.4370.61。合成页面使用 data:，浏览器显式断网，不使用线上订单及登录状态。
+
+命令：
+~~~powershell
+python -B -m unittest discover -s tests -q
+$env:CASMART_RECEIPT_BROWSER_TEST = '1'
+$env:CASMART_TEST_EDGEDRIVER = '本机匹配 Edge 的 msedgedriver.exe 路径'
+python -B -m unittest discover -s tests -p test_order_receipt_browser.py -v
+~~~
+
+### 真实腾讯导出验证
+
+本轮未执行。
+
+### 线上授权验证
+
+本轮未操作真实采购单据。用户截图作为缺陷线索；修复后的真实签收仍待本人重新启动 E 盘任务验证。已有输出清单及附件未改写，上传和最终签收继续保留原有人工确认。

@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from attachments.core import Asset, Cell, Sheet, classify
-from order_list import Order
+from order_list import Order, Page
 import order_receipt as receipt
 from receipt_materials import ReceiptStopped, accepts_file, build_plan, build_supplier_plan, load_manifest
 
@@ -186,11 +186,62 @@ class ReceiptTests(unittest.TestCase):
                 self.assertEqual(browser.upload.call_count, upload_count)
                 browser.finish.assert_not_called()
 
+    def test_unexpected_cli_error_has_location_without_private_message(self):
+        def failed_browser(*_args, **_kwargs):
+            raise AttributeError("private-document-url-and-account", name="missing_receipt_option")
+        with patch.object(receipt.shared, "load_school_login_url", return_value="https://login.invalid"), \
+             patch.object(receipt.shared, "ask_credentials", return_value={}), \
+             patch.object(receipt.shared, "init_driver", return_value=Mock()), \
+             patch.object(receipt.shared, "auto_login_if_needed", return_value=True), \
+             patch.object(receipt.shared, "ensure_target_page", return_value=True), \
+             patch.object(receipt, "ReceiptBrowser", side_effect=failed_browser), redirect_stdout(StringIO()) as output:
+            code = receipt.main(["--folder", str(self.path.parent), "--execute"])
+        self.assertEqual(code, 2)
+        self.assertRegex(output.getvalue(), r"test_order_receipt\.py 第 \d+ 行")
+        self.assertIn("属性 missing_receipt_option", output.getvalue())
+        self.assertNotIn("private-document-url-and-account", output.getvalue())
+
     def test_cli_preflight_accepts_folder_and_does_not_start_browser(self):
         with patch.object(receipt.shared, "init_driver") as launch, redirect_stdout(StringIO()):
             code = receipt.main(["--folder", str(self.path.parent)])
         self.assertEqual(code, 0)
         launch.assert_not_called()
+
+
+class ReceiptPageWaitTests(unittest.TestCase):
+    """直接覆盖签收页面初始无按钮的路径，不依赖被默认跳过的浏览器测试。"""
+
+    def page(self, read):
+        browser = receipt.ReceiptBrowser.__new__(receipt.ReceiptBrowser)
+        clock = [0.0]
+        browser.read_page_once = lambda: read(clock[0])
+
+        def poll(check, _reason):
+            for tick in range(31):
+                clock[0] = tick / 4
+                result = check()
+                if result:
+                    return result
+            self.fail("签收页面在模拟等待期限内未稳定")
+
+        browser.wait = poll
+        with patch.object(receipt.time, "monotonic", side_effect=lambda: clock[0]):
+            result = browser.page()
+        return result, clock[0]
+
+    def test_initial_empty_list_waits_for_late_receipt_button(self):
+        empty = Page((), None, "", ())
+        ready = Page(((web_row(SUPPLIER), object()),), None, "", ("rendered-row",))
+        result, elapsed = self.page(lambda now: empty if now < 0.5 else ready)
+        self.assertIs(result, ready)
+        self.assertGreaterEqual(elapsed, 1.5)
+
+    def test_stable_empty_receipt_page_can_continue_to_later_pages(self):
+        empty = Page((), None, "", ())
+        result, elapsed = self.page(lambda _now: empty)
+        self.assertIs(result, empty)
+        self.assertGreaterEqual(elapsed, 3.0)
+
 
 
 if __name__ == "__main__":
