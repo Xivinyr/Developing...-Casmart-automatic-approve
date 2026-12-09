@@ -53,10 +53,9 @@ WAIT_TIME = 15
 LOGIN_WAIT_SECONDS = 600  # 留出验证码、微信或其他学校验证的人工操作时间。
 LOGIN_POLL_SECONDS = 0.2  # 仅在条件未达到时短暂等待。
 AFTER_SUBMIT_CLICK_SECONDS = 0.3
-APPROVAL_LIST_WAIT_SECONDS = 30  # 包括整页暂时没有送审按钮的情况。
+APPROVAL_LIST_WAIT_SECONDS = 30  # 只用于等待加载、确认后刷新或翻页完成。
 APPROVAL_LIST_STABLE_SECONDS = 1.0
 APPROVAL_LIST_POLL_SECONDS = 0.25
-APPROVAL_EMPTY_RECHECK_SECONDS = 3.0  # 判定本页无单可送审前，再确认一次。
 MAX_PAGES = 0  # 0 表示不限制页数
 SUBMIT_KEYWORDS = ("送审", "提交审核", "提交审批")
 CONFIRM_KEYWORDS = ("确定", "确认", "提交", "送审")
@@ -438,12 +437,11 @@ def read_approval_list(driver, depth=0):
 
 
 def wait_for_approval_list(driver, *, after_order=None, after_page=None, timeout=None, stable_seconds=None):
-    """等稳定的列表。持续没有按钮时延时复查，再决定是否结束本页。"""
+    """等待列表加载稳定后检查一次；没有可用送审按钮也立即返回。"""
     timeout = APPROVAL_LIST_WAIT_SECONDS if timeout is None else timeout
     stable_seconds = APPROVAL_LIST_STABLE_SECONDS if stable_seconds is None else stable_seconds
     deadline = time.monotonic() + timeout
     last_signature, stable_since = None, None
-    empty_recheck_started = None
     while True:
         driver.switch_to.default_content()
         url = driver.current_url
@@ -465,26 +463,13 @@ def wait_for_approval_list(driver, *, after_order=None, after_page=None, timeout
         if signature != last_signature:
             last_signature, stable_since = signature, now
         stable = view is not None and now - stable_since >= stable_seconds
-        if stable and view.first_action:
-            if empty_recheck_started is not None:
-                print("复查发现可用的送审按钮，继续处理本页。")
+        if stable:
             return view
-        if stable and empty_recheck_started is None and now >= deadline:
-            empty_recheck_started = now
-            # 给复查期间可能发生的重绘留出有上限的就绪时间。
-            deadline = now + APPROVAL_EMPTY_RECHECK_SECONDS + timeout
-            print(f"暂未发现可用送审按钮，等待 {APPROVAL_EMPTY_RECHECK_SECONDS:g} 秒后复查……")
-        if stable and empty_recheck_started is not None:
-            # 表格、按钮或分页有变动就重新计时。完成结论依据的是最新一次读取。
-            if now - max(empty_recheck_started, stable_since) >= APPROVAL_EMPTY_RECHECK_SECONDS:
-                return view
         if now >= deadline:
             if after_order is not None:
                 reason = "确认后列表未达到稳定状态，送审结果待人工核对。"
             elif after_page is not None:
                 reason = "翻页后未看到新的稳定单据数据，请检查浏览器。"
-            elif empty_recheck_started is not None:
-                reason = "复查期间单据列表未恢复稳定，请检查页面。"
             else:
                 reason = "未等到单据列表稳定，请检查是否仍在加载。"
             raise ApprovalListError(reason)
@@ -1137,6 +1122,12 @@ def main(argv=None):
             print(f"\n--- 正在处理第 {page_count} 页 ---")
             current_count, view = process_current_page(driver, view)
             total_processed += current_count
+
+            # 本页检查后没有送审条目就结束，不能跨过空页寻找更后面的单据。
+            # 处理过条目的页面仍可翻下一页，但新页无按钮时不再继续翻。
+            if current_count == 0:
+                print("本页检查未发现可用送审按钮，停止本次送审，不再翻页。")
+                break
 
             if MAX_PAGES and page_count >= MAX_PAGES:
                 print(f"已达到最大处理页数：{MAX_PAGES}")

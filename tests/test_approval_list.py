@@ -30,12 +30,11 @@ class ApprovalWaitTests(unittest.TestCase):
             return action()
 
     def test_ready_document_with_late_buttons_keeps_polling_and_checks_stability(self):
-        placeholder = listing("SYN-001")
         short_lived = listing("SYN-001", actions=[("SYN-001", True, "old-element")])
         final = listing("SYN-001", actions=[("SYN-001", True, "new-element")])
         def read(now):
             if now < 2:
-                return placeholder
+                return None  # 列表尚在加载，不能当成稳定的无按钮页面。
             if now < 2.5:
                 return short_lived
             return final
@@ -43,39 +42,30 @@ class ApprovalWaitTests(unittest.TestCase):
         self.assertEqual(result.first_action, ("SYN-001", "new-element"))
         self.assertEqual(self.now, 3.5)
 
-    def test_empty_or_disabled_list_waits_full_window_and_recheck(self):
+    def test_stable_empty_or_disabled_list_returns_after_one_check(self):
         for view in (listing(), listing("SYN-001", actions=[("SYN-001", False, "disabled")])):
             with self.subTest(view=view):
                 self.now = 0
                 self.assertEqual(self.run_with_page(lambda _: view,
                     lambda: approval.wait_for_approval_list(self.driver)), view)
-                self.assertEqual(self.now, 6 + approval.APPROVAL_EMPTY_RECHECK_SECONDS)
+                self.assertEqual(self.now, approval.APPROVAL_LIST_STABLE_SECONDS)
 
-    def test_button_appearing_during_recheck_still_gets_processed(self):
+    def test_stable_empty_page_does_not_wait_for_later_buttons(self):
         no_button = listing("SYN-001")
         loaded = listing("SYN-001", actions=[("SYN-001", True, "late-action")])
         result = self.run_with_page(lambda now: no_button if now < 7 else loaded,
             lambda: approval.wait_for_approval_list(self.driver))
-        self.assertEqual(result.first_action, ("SYN-001", "late-action"))
-        self.assertEqual(self.now, 8)
-        self.assertIn("复查发现可用的送审按钮", self.output.getvalue())
+        self.assertEqual(result, no_button)
+        self.assertEqual(self.now, 1)
+        self.assertNotIn("复查发现", self.output.getvalue())
 
-    def test_recheck_starts_again_when_list_refreshes(self):
-        initial = listing("SYN-001")
+    def test_loading_finishes_before_empty_page_is_checked(self):
         refreshed = listing("SYN-002")
         def read(now):
-            if now < 7:
-                return initial
-            return None if now < 9 else refreshed
+            return None if now < 2 else refreshed
         result = self.run_with_page(read, lambda: approval.wait_for_approval_list(self.driver))
         self.assertEqual(result, refreshed)
-        self.assertEqual(self.now, 9 + approval.APPROVAL_EMPTY_RECHECK_SECONDS)
-
-    def test_unfinished_recheck_fails_instead_of_reporting_no_buttons(self):
-        initial = listing("SYN-001")
-        with self.assertRaisesRegex(approval.ApprovalListError, "复查期间单据列表未恢复稳定"):
-            self.run_with_page(lambda now: initial if now < 7 else None,
-                lambda: approval.wait_for_approval_list(self.driver))
+        self.assertEqual(self.now, 3)
 
     def test_unready_list_times_out_without_clicking(self):
         with patch.object(approval, "safe_click") as click:
@@ -139,7 +129,7 @@ class ApprovalWaitTests(unittest.TestCase):
                     lambda: approval.click_next_page(self.driver, previous))
         click.assert_called_once_with(self.driver, "next")
 
-    def test_main_processes_two_pages_with_late_pagination_and_old_rows(self):
+    def test_main_processes_two_nonempty_pages_and_waits_for_new_rows(self):
         def click(_driver, button):
             self.serial.append((button, self.now))
             return True
@@ -148,9 +138,7 @@ class ApprovalWaitTests(unittest.TestCase):
             if not self.serial:
                 return listing("SYN-001", actions=[("SYN-001", True, "first")], next_button="next")
             if len(self.serial) == 1:
-                # 第一次没有送审按钮时分页也未就绪。复查必须使用最新分页控件。
-                next_button = "next" if now >= self.serial[0][1] + 7 else None
-                return listing("SYN-001", next_button=next_button)
+                return listing("SYN-001", next_button="next")
             if len(self.serial) == 2:
                 if now < self.serial[1][1] + 2:
                     return listing("SYN-001", page="2", actions=[("SYN-001", True, "first")])
@@ -170,6 +158,47 @@ class ApprovalWaitTests(unittest.TestCase):
         self.assertGreaterEqual(self.serial[2][1] - self.serial[1][1], 3)
         self.assertIn("本次检查 2 页，共触发送审 2 条", self.output.getvalue())
         close.assert_called_once()
+
+    def run_main(self):
+        with patch.object(approval, "ask_credentials", return_value={}), \
+             patch.object(approval, "init_driver", return_value=self.driver), \
+             patch.object(approval, "auto_login_if_needed", return_value=True), \
+             patch.object(approval, "ensure_target_page", return_value=True), \
+             patch.object(approval, "confirm_submit_dialog", return_value=True), \
+             patch.object(approval, "print_toast_message"):
+            return approval.main(["--via-casmart"])
+
+    def test_initial_empty_page_stops_without_flipping(self):
+        empty = listing("SYN-EMPTY", next_button="next-to-problem")
+        with patch.object(approval, "safe_click", return_value=True) as click:
+            code = self.run_with_page(lambda _: empty, self.run_main)
+        self.assertEqual(code, 0)
+        click.assert_not_called()
+
+    def test_first_empty_next_page_stops_before_later_problem_orders(self):
+        first = listing("SYN-001", actions=[("SYN-001", True, "first")], next_button="next")
+        done = listing("SYN-001", next_button="next")
+        gap = listing("SYN-EMPTY", page="2", next_button="next-to-problem")
+        problem = listing("SYN-PROBLEM", page="3", actions=[("SYN-PROBLEM", True, "problem")])
+
+        def click(_driver, button):
+            self.serial.append((button, self.now))
+            return True
+
+        def read(now):
+            if not self.serial:
+                return first
+            if len(self.serial) == 1:
+                return done
+            if len(self.serial) == 2:
+                return done if now < self.serial[-1][1] + 2 else gap
+            return problem  # 必须止于第 2 页，不能接触后面的待排除条目。
+
+        with patch.object(approval, "safe_click", side_effect=click):
+            code = self.run_with_page(read, self.run_main)
+        self.assertEqual(code, 0)
+        self.assertEqual([button for button, _ in self.serial], ["first", "next"])
+        self.assertIn("本次检查 2 页，共触发送审 1 条", self.output.getvalue())
 
     def test_desktop_console_waits_on_startup_error_too(self):
         with patch.object(approval, "ask_credentials", return_value={}), \
