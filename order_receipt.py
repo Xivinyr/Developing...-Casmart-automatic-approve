@@ -139,7 +139,7 @@ def upload_groups(slots, files):
 
 @dataclass(frozen=True)
 class ReceiptPage(Page):
-    # 将本次读取的范围与页面内容一起等待稳定，避免提前锁住未完成初始化的控件。
+    # 记录本次渲染快照用于等待稳定，不要求不同页面的快照相等。
     scope: tuple = ()
 
 
@@ -191,8 +191,8 @@ class ReceiptBrowser(OrderListBrowser):
         relevant = tuple((context, state) for context, state in scopes
                          if path[:len(context)] == context)
         scope = relevant, path
-        if self.scope is not None and scope != self.scope:
-            raise ReceiptStopped("筛选或分页范围发生变化，请重新运行签收。")
+        # 列表重载会重建筛选框、默认值及控件 ID；这些变化只用于等待稳定，不拦截任务。
+        # 点击前另行核对目标行，上传/签收前继续核对供应商、商品和附件回执。
         self.enter(path)
         if not page.pager and self.driver.execute_script(r"""
             return [...document.querySelectorAll('button,a,[role=button]')].some(element =>
@@ -221,7 +221,7 @@ class ReceiptBrowser(OrderListBrowser):
             seconds = RECEIPT_LIST_STABLE_SECONDS if current.rows else RECEIPT_EMPTY_RECHECK_SECONDS
             if now - since < seconds:
                 return False
-            # 初始加载允许控件、默认值和列表所在 iframe 完成渲染；稳定后才锁定范围。
+            # 等控件、默认值和列表区域完成渲染；仅记录本次稳定快照。
             if scope is not None:
                 self.scope = scope
             return current
@@ -384,7 +384,8 @@ class ReceiptBrowser(OrderListBrowser):
         self.open_url = None
         self.image_uploads = []
         self.failed_messages = set()
-        # 沿用初始筛选范围，跳转后的真实筛选变化仍须停止。
+        # 主动返回列表是新一轮读取，不拿签收前的整页状态作比较。
+        self.scope = None
         self.page()
 
     def checked_form(self, plan):

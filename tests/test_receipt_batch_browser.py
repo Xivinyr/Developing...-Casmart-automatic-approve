@@ -13,7 +13,7 @@ from selenium import webdriver
 from selenium.webdriver.edge.service import Service
 import order_receipt as receipt
 from receipt_materials import ReceiptStopped, load_manifest
-from order_list import READ_SCOPE
+from order_list import READ_SCOPE, OrderListStopped
 from test_order_receipt_browser import FixtureBrowser
 from test_casmart_uploads import HOOK, NATIVE_HTML, SUPPLIER, image_plan
 
@@ -66,10 +66,20 @@ class BatchBrowser(FixtureBrowser):
         """)
 
     def return_to_list(self):
-        self.guard_receipt()
-        self.driver.execute_script("document.querySelectorAll('.layui-layer').forEach(e=>e.remove());renderList(1)")
-        self.open_url=None;self.image_uploads=[];self.failed_messages=set()
-        self.page()
+        # data: 无法做线上导航，仅替换 driver.get 的页面载入动作；执行真实返回流程。
+        def load_list(url):
+            assert url == self.list_url
+            self.driver.execute_script("""
+                document.querySelectorAll('.layui-layer').forEach(e=>e.remove());
+                renderList(1);
+                if(window.reloadWidgets){
+                    const old=document.querySelector('#batch-filter') || document.querySelector('[data-refreshed-filter]');
+                    old.outerHTML='<input data-refreshed-filter id="filter-'+(++window.reloadWidgets)+'" value="初始化">';
+                    setTimeout(()=>document.querySelector('[data-refreshed-filter]').value='网页回填默认值',300);
+                }
+            """)
+        with patch.object(self.driver,'get',side_effect=load_list):
+            super().return_to_list()
 
 
 @unittest.skipUnless(os.environ.get('CASMART_RECEIPT_BROWSER_TEST')=='1','需显式开启本机断网 Edge 批量签收回归')
@@ -175,15 +185,33 @@ class BatchBrowserTests(unittest.TestCase):
         browser.open_receipt(entry)
         self.assertEqual([e[1] for e in self.events('open-bill')],['A'])
 
-    def test_real_filter_and_page_size_changes_still_stop_before_opening(self):
+    def test_filter_and_page_size_changes_with_same_entry_are_rechecked(self):
         for selector,value in (('#batch-filter','其他供应商'),('#batch-page-size','40')):
             with self.subTest(selector=selector):
                 browser=self.start([self.bill('A',[self.products[0]])])
                 entry=browser.next_entry(set())
                 self.driver.execute_script('document.querySelector(arguments[0]).value=arguments[1]',selector,value)
-                with self.assertRaisesRegex(ReceiptStopped,'范围发生变化'):
-                    browser.open_receipt(entry)
-                self.assertEqual(self.events('open-bill'),[])
+                browser.open_receipt(entry)
+                self.assertEqual(self.events('open-bill'),[['open-bill','A']])
+                self.assertEqual(self.events('image-upload'),[])
+
+    def test_actual_target_row_change_still_stops_before_opening(self):
+        browser=self.start([self.bill('A',[self.products[0]])])
+        entry=browser.next_entry(set())
+        self.driver.execute_script("bills[0].id='different-order';renderList(1)")
+        with self.assertRaisesRegex(OrderListStopped,'行内容.*变化'):
+            browser.open_receipt(entry)
+        self.assertEqual(self.events('open-bill'),[])
+        self.assertEqual(self.events('image-upload'),[])
+
+    def test_production_return_reinitializes_widgets_and_continues_signing(self):
+        browser=self.start([self.bill('A',[self.products[0]]),self.bill('B',[self.products[1]])])
+        self.driver.execute_script('window.reloadWidgets=1')
+        self.assertEqual(self.run_batch(browser),2)
+        self.assertEqual([e[1] for e in self.events('bill-confirm')],['A','B'])
+        self.assertEqual(len(self.events('image-upload')),8)
+        self.assertEqual(self.driver.execute_script('return window.reloadWidgets'),3)
+        self.assertEqual(self.driver.execute_script("return document.querySelector('[data-refreshed-filter]').value"),'网页回填默认值')
 
 
 if __name__=='__main__':

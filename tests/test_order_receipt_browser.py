@@ -316,13 +316,12 @@ class ReceiptBrowserTests(unittest.TestCase):
             self.execute(browser)
         self.assertEqual([event[0] for event in self.events()], ["open", "upload", "finish"])
 
-    def test_changed_filter_after_entry_is_ready_stops_before_click(self):
+    def test_changed_filter_with_same_verified_entry_does_not_block_click(self):
         browser = self.start("async-filter-bootstrap")
         entry = browser.first_entry()
         self.driver.execute_script("document.querySelector('#supplier-filter').value = '另一个筛选'")
-        with self.assertRaisesRegex(ReceiptStopped, "范围发生变化"):
-            browser.open_receipt(entry)
-        self.assertEqual(self.events(), [])
+        browser.open_receipt(entry)
+        self.assertEqual(self.events(), [["open", SUPPLIER]])
 
     def test_unrelated_frame_does_not_change_root_receipt_scope(self):
         browser = self.start("single")

@@ -94,15 +94,29 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(receipt.run_receipt(browser,self.path,self.report),0)
         browser.open_receipt.assert_not_called();browser.upload.assert_not_called();browser.finish.assert_not_called()
 
-    def test_return_to_list_keeps_scope_and_resets_per_bill_upload_state(self):
+    def test_return_to_list_discards_old_snapshot_and_reloads_next_bill_state(self):
         browser=receipt.ReceiptBrowser.__new__(receipt.ReceiptBrowser)
         browser.driver=Mock();browser.list_url='https://member.casmart.com.cn/supplier/offline/bill/list'
-        browser.guard_receipt=Mock();browser.page=Mock()
-        browser.scope=('initial-filter',);browser.open_url='detail';browser.image_uploads=[('old',)]
+        browser.guard_receipt=Mock()
+        browser.scope=('old-widget-ids',);browser.open_url='detail';browser.image_uploads=[('old',)]
+        def stable_new_page():
+            self.assertIsNone(browser.scope)
+            self.assertEqual(browser.image_uploads,[])
+            browser.scope=('new-widget-ids',)
+        browser.page=Mock(side_effect=stable_new_page)
         receipt.ReceiptBrowser.return_to_list(browser)
         browser.driver.get.assert_called_once_with(browser.list_url);browser.page.assert_called_once()
-        self.assertEqual(browser.scope,('initial-filter',));self.assertEqual(browser.image_uploads,[])
+        self.assertEqual(browser.scope,('new-widget-ids',))
         self.assertIsNone(browser.open_url)
+
+    def test_return_navigation_failure_still_stops_before_loading_next_order(self):
+        browser=receipt.ReceiptBrowser.__new__(receipt.ReceiptBrowser)
+        browser.driver=Mock();browser.list_url='https://member.casmart.com.cn/supplier/offline/bill/list'
+        browser.guard_receipt=Mock(side_effect=ReceiptStopped('已离开 Casmart'))
+        browser.page=Mock()
+        with self.assertRaisesRegex(ReceiptStopped,'已离开 Casmart'):
+            receipt.ReceiptBrowser.return_to_list(browser)
+        browser.driver.get.assert_not_called();browser.page.assert_not_called()
 
 
 class PaginationTests(unittest.TestCase):
