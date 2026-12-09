@@ -121,7 +121,7 @@ class TaskMenu:
 
         attachments = ttk.LabelFrame(body, text="文档附件下载与分类", padding=(12, 6))
         attachments.grid(sticky="ew", pady=(10, 0))
-        self.add_task(attachments, FEISHU_TASK, "手动复制飞书附件列，下载分类图片及发票。", self.feishu_sheet)
+        self.add_task(attachments, FEISHU_TASK, "复制 K 到 W 数据区域，下载附件并保存供应商供签收。", self.feishu_sheet)
         self.add_task(attachments, ONLINE_TASK, "手动选取并复制表格，输入 c 提取图片及供应商。", self.online_sheet)
         self.add_task(attachments, "本地 XLSX 附件分类", "选择已导出的 XLSX，提取并分类其中的附件。", self.local_xlsx)
 

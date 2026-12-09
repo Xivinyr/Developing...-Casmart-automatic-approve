@@ -104,3 +104,28 @@ node --test browser/feishu.test.mjs browser/selection_download.test.mjs browser/
 用户提供真实飞书知识库表格链接和界面截图，确认附件列仍为 T/U/V/W。独立浏览器访问后转到 accounts.doubao.com 登录页，自动审批拒绝访问该独立认证来源，未继续登录或下载。用户随后明确反馈“已经我自己测试过了，可以用，暂时不用验证了”，按要求停止线上验证。用户自行测试可用与本轮自动合成验证分开记录；未报告真实附件覆盖率或原图质量核验结果。
 
 操作说明与官方依据见 [飞书附件说明](FEISHU_ATTACHMENTS.md)。
+
+
+## 2026-12-09 22:18 飞书供应商必填回归
+
+### 合成验证
+
+本轮用户要求只修改代码，使下次输出带供应商，不修改已经输出的批次。开发目录、Python 3.12.15、Node.js 24.22.3 和 Playwright 1.62.1 沿用上述环境。
+
+飞书的手动选区现在要求含供应商的完整范围（默认 K 到 W）。只复制 T 到 W 时在资源获取与分类前返回 supplier_range_required，提示重新选区；原表对应供应商为空时继续按现有 supplier_missing 检查。正常选区复用腾讯的行号、显式合并格与 supplier 保存逻辑，终端新增供应商已写入条数。腾讯四列下载保持兼容。修复前的四列选区未携带供应商，属于缺陷触发条件。
+
+- Python：111 项通过，27 项需显式启用的业务浏览器用例跳过；实际输出 Ran 138 tests in 1.206s / OK (skipped=27)。
+- Node / Chromium：11 项通过，0 失败；命令为 node --test browser/selection_metadata.test.mjs browser/feishu.test.mjs。新增飞书供应商必填/腾讯四列兼容回归；飞书合成选区经浏览器获取附件并分类后，已实际调用 build_supplier_plan，成功生成含 1 件商品、4 个文件的签收计划。供应商合并格和新 manifest 的既有用例通过。
+- node --check browser/attachment_task.mjs 与 git diff --check 通过。没有操作签收网页。
+
+### 真实本地批次诊断
+
+只读核对本机用户提到的批次：共 9 条商品，0 条含 supplier；相应选区快照仅有 20/21/22/23 列（T/U/V/W），没有 K 列。这是本轮诊断证据，不是修复后的真实下载验收。按用户要求，现有清单及附件保持原样。
+
+### 真实腾讯导出验证
+
+本轮未执行。
+
+### 线上授权验证
+
+本轮未执行真实飞书复制下载或采购签收。下次需结束旧飞书下载任务，重新启动 E 盘入口并复制 K 到 W。

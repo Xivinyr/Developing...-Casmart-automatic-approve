@@ -22,7 +22,8 @@ export function selectionColumns(settings = {}, requestedStart = 'T') {
   };
 }
 
-export function prepareSelectionMetadata(sheets, range, startRow = 2, { allowAttachmentsOnly = false } = {}) {
+export function prepareSelectionMetadata(sheets, range, startRow = 2,
+  { allowAttachmentsOnly = false, requireSupplier = false } = {}) {
   const fullLeft = columnNumber(range.startCol), fullRight = columnNumber(range.endCol);
   const supplier = columnNumber(range.supplierColumn);
   const attachmentColumns = new Set(range.attachmentColumns);
@@ -30,6 +31,8 @@ export function prepareSelectionMetadata(sheets, range, startRow = 2, { allowAtt
     const firstCol = Math.min(...sheet.cells.map(cell => cell.col));
     const attachmentsOnly = allowAttachmentsOnly && firstCol === Math.min(...attachmentColumns)
       && !sheet.cells.some(cell => cell.col === supplier);
+    // 飞书批次用于采购签收时必须同时取得供应商，不能只下载四列附件后才发现缺字段。
+    if (requireSupplier && attachmentsOnly) throw failure('supplier_range_required');
     const left = attachmentsOnly ? Math.min(...attachmentColumns) : fullLeft;
     const right = attachmentsOnly ? Math.max(...attachmentColumns) : fullRight;
     const lastRow = Math.max(0, ...sheet.cells.map(cell => cell.row), ...sheet.merges.map(merge => merge[2]));

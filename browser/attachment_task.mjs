@@ -66,8 +66,12 @@ export async function runAuthorized({ provider = 'tencent', args = process.argv.
   const invoiceDir = path.join(local, 'invoice-downloads', crypto.randomUUID());
   const configArgs = config ? ['--config', config] : [];
   const selectionHints = {
-    clipboard_range_mismatch: '请手动复制完整的附件列，或 ' + selection.startCol + ' 到 ' + selection.endCol + ' 列后重试。',
+    clipboard_range_mismatch: feishu
+      ? '请复制 ' + selection.startCol + ' 到 ' + selection.endCol + ' 的完整数据区域（包含供应商），再输入 c。'
+      : '请手动复制完整的附件列，或 ' + selection.startCol + ' 到 ' + selection.endCol + ' 列后重试。',
     supplier_missing: '有商品缺少对应的供应商名称，请在原表补齐后重新复制。',
+    supplier_range_required: '本次只复制了附件列，尚未包含供应商。请复制 ' + selection.startCol + ' 到 '
+      + selection.endCol + ' 的完整数据区域（含 ' + selection.supplierColumn + ' 列供应商），再输入 c。',
     selection_has_no_attachments: '选区中没有可分类的商品附件或发票文件名。',
   };
   let pendingInvoices = Promise.resolve();
@@ -121,8 +125,11 @@ export async function runAuthorized({ provider = 'tencent', args = process.argv.
     console.log((feishu ? '飞书' : '腾讯文档') + '附件任务目录：' + project);
     if (feishu) console.log('请在此独立浏览器登录，并确认已打开需要处理的月份工作表。');
     if (selectionOnly) {
-      console.log('请手动选择 ' + attachmentRange + ' 附件列，按 Ctrl+C 后输入 c 提取图片。' +
-        '需要同时保存供应商时，选择 ' + selection.startCol + ' 到 ' + selection.endCol + ' 列。');
+      console.log(feishu
+        ? '请手动选择 ' + selection.startCol + ' 到 ' + selection.endCol + ' 的完整数据区域（含 '
+          + selection.supplierColumn + ' 列供应商），按 Ctrl+C 后输入 c 下载分类。供应商将写入清单供采购签收使用。'
+        : '请手动选择 ' + attachmentRange + ' 附件列，按 Ctrl+C 后输入 c 提取图片。'
+          + '需要同时保存供应商时，选择 ' + selection.startCol + ' 到 ' + selection.endCol + ' 列。');
     } else {
       console.log('请在浏览器登录并完成验证。导出 XLSX 后会自动分类，并尝试下载表格保留的发票链接。' +
         '手动选区请复制 ' + selection.startCol + ' 到 ' + selection.endCol + ' 列。');
@@ -167,7 +174,7 @@ export async function runAuthorized({ provider = 'tencent', args = process.argv.
       let sheets;
       try {
         sheets = prepareSelectionMetadata(JSON.parse(await readFile(prepared,'utf8')), selection, startRow,
-          { allowAttachmentsOnly: true });
+          { allowAttachmentsOnly: true, requireSupplier: feishu });
       } catch (error) {
         clipboardNeedsReview = true;
         console.log(selectionHints[error.code] || '无法核对本次选区，请重新复制。');

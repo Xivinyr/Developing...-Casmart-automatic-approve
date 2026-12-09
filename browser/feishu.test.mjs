@@ -64,7 +64,7 @@ test('飞书合成选区：供应商、图片、PDF 到分类落盘；图片字�
       'from attachments.__main__ import snapshot',
       'print(json.dumps(snapshot(read_manual_html(sys.stdin.read()),invoice_config={},include_filenames=True),ensure_ascii=False))'].join('\n');
     const data = JSON.parse(runPython(['-c', code], raw));
-    const sheets = prepareSelectionMetadata(data, selectionColumns(), 2, { allowAttachmentsOnly: true });
+    const sheets = prepareSelectionMetadata(data, selectionColumns(), 2, { allowAttachmentsOnly: true, requireSupplier: true });
     assert.equal(await hydrateSelectionAssets(page, sheets), 0);
     const capture = path.join(temp, 'capture.json');
     await writeFile(capture, JSON.stringify(sheets));
@@ -73,6 +73,13 @@ test('飞书合成选区：供应商、图片、PDF 到分类落盘；图片字�
     assert.equal(summary.missing_records, 0);
     const report = JSON.parse(await readFile(path.join(summary.output, 'manifest.json'), 'utf8'));
     assert.equal(report.records[0].supplier, '合成供应商');
+    const receiptCode = ['import json,sys', 'from pathlib import Path',
+      'from receipt_materials import build_supplier_plan',
+      'p=Path(sys.argv[1]);r=json.loads(p.read_text(encoding="utf-8"))',
+      'plan=build_supplier_plan(p,r,"合成供应商")',
+      'print(json.dumps({"products":len(plan.products),"files":len(plan.files)}))'].join('\n');
+    assert.deepEqual(JSON.parse(runPython(['-c', receiptCode, path.join(summary.output, 'manifest.json')])),
+      { products: 1, files: 4 });
     const files = (await readdir(summary.output, { recursive: true })).filter(file => /\.(png|pdf)$/.test(file));
     assert.equal(files.length, 4);
     for (const file of files) assert.deepEqual(await readFile(path.join(summary.output, file)),

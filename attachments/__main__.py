@@ -51,6 +51,10 @@ def report_summary(root, report, human=False):
         print('未识别到报账记录。请检查选区中的供应商和附件列与配置一致，并包含数据行。')
     else:
         print(f"已保存 {report['saved']} 个附件，{gaps}/{len(records)} 条记录有缺项。")
+        suppliers = sum(bool(record.get('supplier')) and not record.get('supplier_conflict') for record in records)
+        print(f'已记录供应商：{suppliers}/{len(records)} 条商品。')
+        if suppliers < len(records):
+            print('采购签收需要供应商信息；请复制包含供应商的完整选区（默认 K 到 W），或用原采购表补齐该批次。')
     if saved:
         print('已保存：' + '，'.join(f'{label} {count}' for label, count in saved.items()))
     if missing:

@@ -138,3 +138,15 @@ test('同一次新选区生成的图片和供应商直接写入新 manifest，�
     await rm(folder, { recursive: true, force: true });
   }
 });
+
+test('飞书用于签收的批次必须包含供应商；腾讯四列入口仍兼容', () => {
+  const sheets = snapshot();
+  const options = { allowAttachmentsOnly: true, requireSupplier: true };
+  const complete = prepareSelectionMetadata(sheets, selectionColumns(), 2, options);
+  assert.equal(complete[0].cells.find(cell => cell.col === 11).text, '供应商甲');
+  sheets[0].cells = sheets[0].cells.filter(cell => cell.col >= 20);
+  assert.throws(() => prepareSelectionMetadata(sheets, selectionColumns(), 2, options),
+    { code: 'supplier_range_required' });
+  assert.equal(prepareSelectionMetadata(sheets, selectionColumns(), 2,
+    { allowAttachmentsOnly: true })[0].cells.length, 4);
+});
