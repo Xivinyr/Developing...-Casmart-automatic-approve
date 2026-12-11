@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createInterface } from 'node:readline/promises';
+import { createTaskInput } from './task_input.mjs';
 import { processExport, runAttachments, saveInvoiceDownload } from './export_xlsx.mjs';
 import { hydrateVisibleSelectionInvoices } from './selection_invoices.mjs';
 import { downloadVisibleSelectionInvoices } from './selection_download.mjs';
@@ -60,9 +60,9 @@ export async function runAuthorized({ provider = 'tencent', args = process.argv.
     process.exit(2);
   }
   const page = context.pages()[0] || await context.newPage();
-  const rl = createInterface({input:process.stdin,output:process.stdout});
   const downloads = new Set();
   const closing = new AbortController();
+  const rl = createTaskInput({ onClose: () => closing.abort() });
   const invoiceDir = path.join(local, 'invoice-downloads', crypto.randomUUID());
   const configArgs = config ? ['--config', config] : [];
   const selectionHints = {
@@ -81,7 +81,6 @@ export async function runAuthorized({ provider = 'tencent', args = process.argv.
   let clipboardNeedsReview = false;
   let exportNeedsReview = false;
   context.on('close', () => closing.abort());
-  rl.on('close', () => closing.abort());
   context.on('page', bind);
   bind(page);
 
@@ -146,7 +145,11 @@ export async function runAuthorized({ provider = 'tencent', args = process.argv.
           console.log('请先处理表格选区。程序需要选区中的发票文件名来匹配 PDF。');
           continue;
         }
-        const input = (await rl.question('直接回车使用本任务下载的 PDF，或粘贴 PDF 所在文件夹路径：', { signal: closing.signal })).trim();
+        const input = (await rl.question(rl.gui ? '使用本任务下载的 PDF，或选择已确认的 PDF 文件夹。'
+          : '直接回车使用本任务下载的 PDF，或粘贴 PDF 所在文件夹路径：',
+          { signal: closing.signal, kind: 'invoice_folder' })).trim();
+        if (closing.signal.aborted) break;
+        if (rl.gui && input === '__cancel__') continue;
         const folder = input.replace(/^"(.*)"$/, '$1');
         await pendingInvoices;
         if (!folder && invoiceConflict) {

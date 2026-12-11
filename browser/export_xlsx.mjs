@@ -36,7 +36,8 @@ export function runAttachments(python, args) {
     const child = spawn(python, ['-m', 'attachments', ...args], {
       cwd: project,
       stdio: ['ignore', 'inherit', 'inherit'],
-      env: { ...process.env, PYTHONUTF8: '1' },
+      windowsHide: process.env.CASMART_DESKTOP === '1',
+      env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1' },
     });
     child.once('error', reject);
     child.once('close', code => resolve(code ?? 1));

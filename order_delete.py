@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 from datetime import datetime
 import json
+import os
 import sys
 from uuid import uuid4
 
@@ -12,6 +13,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 import songshen as shared
 from order_list import OrderListBrowser, OrderListStopped, PROJECT
+from gui_tasks import GUI_ENV, request_choice
 
 
 DELETE_LABELS = {"删除", "删除订单", "删除单据"}
@@ -155,8 +157,11 @@ class RunLog:
             print(f"[{fields['status']}] 第 {fields['page']} 页第 {fields['row']} 行 {fields['product']}：{fields['reason']}")
 
 
-def preview_choice(count):
+def preview_choice(count, preview=""):
     phrase = f"删除 {count} 条"
+    if os.environ.get(GUI_ENV) == "1":
+        return request_choice("delete_preview", f"请核对本次可删除的 {count} 条单据。",
+                              count=count, preview=preview)
     try:
         return input(f"输入“{phrase}”确认。如在浏览器调整了筛选，输入 r 刷新预览，回车取消：").strip()
     except EOFError:
@@ -189,7 +194,7 @@ def main(argv=None):
             if count:
                 print(preview_text(preview))
             log("preview", scanned=len(preview), candidates=[position(row) for row in preview if row.actionable])
-            choice = preview_choice(count) if args.execute else ""
+            choice = preview_choice(count, preview_text(preview)) if args.execute else ""
             if choice.lower() != "r":
                 break
         confirmed = count > 0 and choice == f"删除 {count} 条"

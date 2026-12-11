@@ -1,14 +1,17 @@
 """报账自动化的桌面任务入口。各任务使用原有独立程序。"""
 import os
 from pathlib import Path
+from queue import Empty
 import shutil
 import subprocess
 import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter.scrolledtext import ScrolledText
 from urllib.parse import urlsplit
 
 from task_runtime import console_python, resolve_selenium_python
+from gui_tasks import DesktopTask
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -95,10 +98,15 @@ class TaskMenu:
     def __init__(self, root):
         self.root = root
         self.process = None
+        self.pending_request = None
+        self.stopping = False
+        self.close_when_done = False
         self.buttons = []
         root.title(f"报账自动化系统 · {PROJECT}")
-        root.minsize(610, 450)
+        root.geometry("1120x760")
+        root.minsize(1020, 660)
         root.columnconfigure(0, weight=1)
+        root.rowconfigure(0, weight=1)
         root.protocol("WM_DELETE_WINDOW", self.close)
 
         style = ttk.Style(root)
@@ -106,30 +114,61 @@ class TaskMenu:
         style.configure("TaskHint.TLabel", foreground="#465769")
         style.configure("Task.TButton", padding=(10, 7), anchor="w")
 
-        body = ttk.Frame(root, padding=(26, 20))
+        body = ttk.Frame(root, padding=(18, 16))
         body.grid(sticky="nsew")
-        body.columnconfigure(0, weight=1)
-        ttk.Label(body, text="报账自动化系统", style="TaskTitle.TLabel").grid(sticky="w")
-        ttk.Label(body, text="选择要运行的任务。", style="TaskHint.TLabel").grid(sticky="w", pady=(4, 14))
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(2, weight=1)
+        ttk.Label(body, text="报账自动化系统", style="TaskTitle.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(body, text="在左侧选择任务，在右侧查看进度并完成操作。", style="TaskHint.TLabel").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(4, 14))
+        tasks = ttk.Frame(body)
+        tasks.grid(row=2, column=0, sticky="nsw", padx=(0, 16))
 
-        approval = ttk.LabelFrame(body, text="Casmart 采购单据", padding=(12, 6))
+        approval = ttk.LabelFrame(tasks, text="Casmart 采购单据", padding=(10, 6))
         approval.grid(sticky="ew")
         self.add_task(approval, "自动送审", "完成学校认证后，按原流程送审线下采购单据。", self.submit)
-        self.add_task(approval, "采购单据签收", "逐单核对本批次商品，自动上传并连续签收匹配的单据。", self.receive_order)
+        self.add_task(approval, "采购单据签收", "核对本批次商品，自动上传并连续签收。", self.receive_order)
         self.add_task(approval, "自动删除", "预览筛选范围，逐条处理有可用删除按钮的单据。", self.delete_orders)
         self.add_task(approval, "仅验证登录", "登录并进入单据列表，适合检查学校认证。", self.login_only)
 
-        attachments = ttk.LabelFrame(body, text="文档附件下载与分类", padding=(12, 6))
+        attachments = ttk.LabelFrame(tasks, text="文档附件下载与分类", padding=(10, 6))
         attachments.grid(sticky="ew", pady=(10, 0))
-        self.add_task(attachments, FEISHU_TASK, "复制 K 到 W 数据区域，下载附件并保存供应商供签收。", self.feishu_sheet)
-        self.add_task(attachments, ONLINE_TASK, "手动选取并复制表格，输入 c 提取图片及供应商。", self.online_sheet)
+        self.add_task(attachments, FEISHU_TASK, "复制含供应商的 K 到 W 区域，再点击下载。", self.feishu_sheet)
+        self.add_task(attachments, ONLINE_TASK, "在网页复制选区后，点击右侧按钮下载和分类。", self.online_sheet)
         self.add_task(attachments, "本地 XLSX 附件分类", "选择已导出的 XLSX，提取并分类其中的附件。", self.local_xlsx)
 
+        work = ttk.LabelFrame(body, text="当前任务", padding=12)
+        work.grid(row=2, column=1, sticky="nsew")
+        work.columnconfigure(0, weight=1)
+        work.rowconfigure(3, weight=1)
+        self.task_title = tk.StringVar(master=root, value="尚未启动任务")
+        ttk.Label(work, textvariable=self.task_title, font=("Microsoft YaHei UI", 12, "bold")).grid(sticky="w")
+        self.progress = ttk.Progressbar(work, mode="indeterminate")
+        self.progress.grid(row=1, column=0, sticky="ew", pady=8)
+        self.instruction = tk.StringVar(master=root, value="任务日志会显示在这里，无需打开 CMD 窗口。")
+        ttk.Label(work, textvariable=self.instruction, wraplength=500, style="TaskHint.TLabel").grid(
+            row=2, column=0, sticky="ew", pady=(0, 8))
+        self.notebook = ttk.Notebook(work)
+        self.notebook.grid(row=3, column=0, sticky="nsew")
+        self.log = ScrolledText(self.notebook, width=58, height=16, wrap="word", state="disabled",
+                                font=("Microsoft YaHei UI", 10))
+        self.preview = ScrolledText(self.notebook, width=58, height=16, wrap="word", state="disabled",
+                                    font=("Microsoft YaHei UI", 10))
+        self.notebook.add(self.log, text="运行日志")
+        self.notebook.add(self.preview, text="删除预览")
+        self.actions = ttk.Frame(work)
+        self.actions.grid(row=4, column=0, sticky="ew", pady=(10, 0))
+        tools = ttk.Frame(work)
+        tools.grid(row=5, column=0, sticky="ew", pady=(10, 0))
+        self.stop_button = ttk.Button(tools, text="中止当前任务", command=self.stop_task, state="disabled")
+        self.stop_button.pack(side="left")
+        ttk.Button(tools, text="清空显示", command=lambda: self.set_text(self.log, "")).pack(side="right")
+
         footer = ttk.Frame(body)
-        footer.grid(sticky="ew", pady=(16, 0))
+        footer.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(12, 0))
         footer.columnconfigure(0, weight=1)
         self.status = tk.StringVar(master=root, value="等待选择任务")
-        ttk.Label(footer, textvariable=self.status, style="TaskHint.TLabel", wraplength=420).grid(
+        ttk.Label(footer, textvariable=self.status, style="TaskHint.TLabel", wraplength=850).grid(
             row=0, column=0, sticky="w"
         )
         ttk.Button(footer, text="打开输出目录", command=self.open_outputs).grid(row=0, column=1, sticky="e", padx=(12, 0))
@@ -137,12 +176,11 @@ class TaskMenu:
     def add_task(self, parent, label, description, action):
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=4)
-        row.columnconfigure(1, weight=1)
         button = ttk.Button(row, text=label, width=23, style="Task.TButton", command=action)
         button.grid(row=0, column=0, sticky="w")
         self.buttons.append(button)
-        ttk.Label(row, text=description, style="TaskHint.TLabel", wraplength=355).grid(
-            row=0, column=1, sticky="w", padx=(12, 0)
+        ttk.Label(row, text=description, style="TaskHint.TLabel", wraplength=290).grid(
+            row=1, column=0, sticky="w", pady=(2, 3)
         )
 
     def submit(self):
@@ -152,7 +190,12 @@ class TaskMenu:
         self.start_casmart("songshen.py", "仅验证登录", "--login-only")
 
     def receive_order(self):
-        self.start_casmart("order_receipt.py", "采购单据签收", "--execute")
+        if self.process is not None:
+            return
+        source = filedialog.askdirectory(parent=self.root, title="选择包含 manifest.json 的分类批次文件夹",
+                                         initialdir=OUTPUTS if OUTPUTS.is_dir() else PROJECT)
+        if source:
+            self.start_casmart("order_receipt.py", "采购单据签收", "--folder", source, "--execute")
 
     def delete_orders(self):
         # 删除是独立任务，不能由送审或附件分类流程自动触发。
@@ -167,8 +210,8 @@ class TaskMenu:
             self.status.set(f"{label}未启动：报账运行环境不可用。")
             messagebox.showerror("报账运行环境不可用", str(exc), parent=self.root)
             return
-        # 登录和送审均保留控制台结果；不会因从其他 Python 打开菜单而误用环境。
-        self.start([python, str(PROJECT / script), *arguments, "--wait-on-exit"], label, console=True)
+        # 沿用业务脚本，标准输出进入主窗口；不再等待终端回车。
+        self.start([python, str(PROJECT / script), *arguments], label)
 
     def local_xlsx(self):
         filename = filedialog.askopenfilename(parent=self.root, title="选择导出的报账表格", filetypes=[("Excel 表格", "*.xlsx")])
@@ -226,43 +269,174 @@ class TaskMenu:
             args.append(batch)
         args.append("--selection-only")
         self.start(
-            args, label, console=True, attachment=True, env=env,
+            args, label, attachment=True, env=env,
         )
 
-    def start(self, args, label, *, console=False, attachment=False, env=None):
+    def start(self, args, label, *, attachment=False, env=None):
         if self.process is not None:
             return
-        # 联网模式需要保留可输入 c/p/q 的终端；离线分类在后台执行。
-        flags = getattr(subprocess, "CREATE_NEW_CONSOLE" if console else "CREATE_NO_WINDOW", 0)
-        streams = {} if console else {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
         try:
-            self.process = subprocess.Popen(args, cwd=PROJECT, env=env, creationflags=flags, **streams)
+            self.process = DesktopTask(args, cwd=PROJECT, env=env)
         except OSError:
+            self.status.set(f"{label}启动失败，请检查运行环境。")
             messagebox.showerror("任务启动失败", "请检查运行环境和项目目录后重试。", parent=self.root)
             return
 
         for button in self.buttons:
             button.state(["disabled"])
-        self.status.set(f"正在运行{label}。" + ("请查看任务窗口。" if console else ""))
-        self.root.after(250, self.check_result, label, attachment)
+        self.stopping = False
+        self.task_title.set(label)
+        self.clear_actions()
+        self.set_text(self.preview, "")
+        self.notebook.select(self.log)
+        self.append_log(f"\n—— {label} ——\n")
+        self.instruction.set("正在处理，请查看下方日志。登录验证和网页选区在浏览器中完成。")
+        self.stop_button.state(["!disabled"])
+        self.progress.start(12)
+        self.status.set(f"正在运行{label}。")
+        self.root.after(100, self.check_result, label, attachment)
 
     def check_result(self, label, attachment):
-        result = self.process.poll()
-        if result is None:
-            self.root.after(250, self.check_result, label, attachment)
-            return
+        # 只在 Tk 主线程更新控件；限制每轮处理量，日志较多时窗口仍能响应。
+        for _ in range(150):
+            try:
+                kind, value = self.process.messages.get_nowait()
+            except Empty:
+                break
+            if kind == "log":
+                self.append_log(value)
+            elif kind == "request" and not self.stopping:
+                self.show_request(value)
+            elif kind == "stop_error":
+                self.stopping = self.close_when_done = False
+                self.stop_button.state(["!disabled"])
+                self.status.set(value)
+                self.append_log(value + "\n")
+            elif kind == "exit":
+                self.finish_task(value, label, attachment)
+                return
+        self.root.after(100, self.check_result, label, attachment)
 
+    def finish_task(self, result, label, attachment):
         self.process = None
+        self.clear_actions()
+        self.progress.stop()
+        self.stop_button.state(["disabled"])
         for button in self.buttons:
             button.state(["!disabled"])
-        if attachment and result == 2:
+        if self.stopping:
+            self.status.set(f"{label}已中止。请核对网页状态和已产生的结果后再运行。")
+        elif attachment and result == 2:
             self.status.set(f"{label}有缺项或错误。若已生成结果，请查看输出目录里的清单。")
         elif result != 0:
             self.status.set(f"{label}异常结束（退出码 {result}）。")
         elif attachment:
             self.status.set(f"{label}已结束，已生成的结果可在输出目录查看。")
         else:
-            self.status.set(f"{label}已结束，请在任务窗口或浏览器中查看结果。")
+            self.status.set(f"{label}已结束，请查看本窗口日志和浏览器结果。")
+        self.instruction.set(self.status.get())
+        self.append_log(self.status.get() + "\n")
+        if self.close_when_done:
+            self.root.destroy()
+
+    @staticmethod
+    def set_text(widget, text):
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("end", text)
+        widget.configure(state="disabled")
+
+    def append_log(self, text):
+        # 旧脚本的文字提示转成按钮名称；交互状态由结构化请求决定，不解析日志。
+        for old, new in (("输入 c", "点击“下载已复制选区”"), ("输入 p", "点击“补齐发票”"),
+                         ("输入 q", "点击“结束附件任务”")):
+            text = text.replace(old, new)
+        at_bottom = self.log.yview()[1] >= 0.98
+        self.log.configure(state="normal")
+        self.log.insert("end", text)
+        excess = int(self.log.index("end-1c").split(".")[0]) - 1500
+        if excess > 0:
+            self.log.delete("1.0", f"{excess + 1}.0")
+        self.log.configure(state="disabled")
+        if at_bottom:
+            self.log.see("end")
+
+    def clear_actions(self):
+        self.pending_request = None
+        for button in self.actions.winfo_children():
+            button.destroy()
+
+    def action(self, label, value):
+        ttk.Button(self.actions, text=label, command=lambda: self.reply(value)).pack(side="left", padx=(0, 6), pady=3)
+
+    def show_request(self, request):
+        self.clear_actions()
+        self.pending_request = request
+        self.progress.stop()
+        kind = request["kind"]
+        if kind == "attachment_command":
+            self.instruction.set("在浏览器选中数据区域并按 Ctrl+C，然后点击“下载已复制选区”。下载完成后可继续复制或补齐发票。")
+            self.action("下载已复制选区", "c")
+            self.action("补齐发票", "p")
+            self.action("结束附件任务", "q")
+        elif kind == "invoice_folder":
+            self.instruction.set("选择 PDF 来源。默认使用本次浏览器任务收到的发票，也可选择本地文件夹。")
+            self.action("使用本次下载的 PDF", "")
+            ttk.Button(self.actions, text="选择 PDF 文件夹…", command=self.choose_invoices).pack(side="left", padx=(0, 6))
+            self.action("返回", "__cancel__")
+        elif kind == "delete_preview":
+            count = request["count"]
+            self.instruction.set(f"本次可删除 {count} 条。请核对“删除预览”；修改网页筛选后点击“刷新预览”。")
+            self.set_text(self.preview, request.get("preview", "") or "当前没有可删除单据。")
+            self.notebook.select(self.preview)
+            if count > 0:
+                ttk.Button(self.actions, text=f"确认删除 {count} 条", command=self.confirm_delete).pack(side="left", padx=(0, 6))
+            self.action("刷新预览", "r")
+            self.action("取消删除", "")
+        else:
+            self.instruction.set("遇到无法识别的交互请求，请中止任务后检查运行版本。")
+        self.status.set("等待操作：" + self.task_title.get())
+
+    def reply(self, value):
+        request = self.pending_request
+        if self.process is None or request is None:
+            return
+        try:
+            self.process.reply(request["id"], value)
+        except (OSError, ValueError):
+            self.status.set("任务已结束或连接已断开，请查看日志。")
+            self.clear_actions()
+            return
+        # 立即撤下按钮，避免双击或旧确认被应用到下一轮请求。
+        self.clear_actions()
+        self.progress.start(12)
+        self.instruction.set("正在处理，请查看下方日志。")
+        self.status.set("正在运行" + self.task_title.get())
+        self.notebook.select(self.log)
+
+    def choose_invoices(self):
+        folder = filedialog.askdirectory(parent=self.root, title="选择已确认的发票 PDF 文件夹")
+        if folder:
+            self.reply(folder)
+
+    def confirm_delete(self):
+        request = self.pending_request
+        if request and request["kind"] == "delete_preview" and messagebox.askyesno(
+                "确认删除", f"将逐条删除刚才预览的 {request['count']} 条单据，确定继续？", parent=self.root):
+            self.reply(f"删除 {request['count']} 条")
+
+    def stop_task(self, *, closing=False):
+        if self.process is None or self.stopping:
+            return
+        if not messagebox.askyesno("中止当前任务", "将中止当前任务及其子进程。已上传、送审、签收或删除的操作不会撤销。\n"
+                                  "请在下次运行前核对网页状态，确定中止？", parent=self.root):
+            return
+        self.stopping = True
+        self.close_when_done = closing
+        self.clear_actions()
+        self.stop_button.state(["disabled"])
+        self.status.set("正在中止任务，请稍候。")
+        self.process.stop()
 
     def open_outputs(self):
         try:
@@ -272,8 +446,8 @@ class TaskMenu:
             messagebox.showinfo("输出目录", str(OUTPUTS), parent=self.root)
 
     def close(self):
-        if self.process is not None and self.process.poll() is None:
-            messagebox.showinfo("任务正在运行", "请先在任务窗口完成或退出当前任务。", parent=self.root)
+        if self.process is not None:
+            self.stop_task(closing=True)
             return
         self.root.destroy()
 

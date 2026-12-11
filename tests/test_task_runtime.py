@@ -78,7 +78,7 @@ class MenuStartupTests(unittest.TestCase):
         self.menu.status = Mock()
         self.menu.start = Mock()
 
-    def test_both_approval_modes_use_checked_python_and_keep_console(self):
+    def test_both_approval_modes_use_checked_python_and_gui_logs(self):
         for action, label, arguments in (
             (self.menu.submit, "自动送审", []),
             (self.menu.login_only, "仅验证登录", ["--login-only"]),
@@ -87,8 +87,8 @@ class MenuStartupTests(unittest.TestCase):
                  patch.object(main, "resolve_selenium_python", return_value="dedicated/python.exe"):
                 action()
                 self.menu.start.assert_called_with(
-                    ["dedicated/python.exe", str(main.PROJECT / "songshen.py"), *arguments, "--wait-on-exit"],
-                    label, console=True,
+                    ["dedicated/python.exe", str(main.PROJECT / "songshen.py"), *arguments],
+                    label,
                 )
 
     def test_dependency_failure_explains_problem_without_spawning(self):
