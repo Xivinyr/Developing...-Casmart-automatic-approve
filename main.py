@@ -1,4 +1,5 @@
 """报账自动化的桌面任务入口。各任务使用原有独立程序。"""
+import json
 import os
 from pathlib import Path
 from queue import Empty
@@ -19,6 +20,7 @@ CONFIG = PROJECT / "config.example.json"
 OUTPUTS = PROJECT / "outputs"
 ONLINE_TASK = "腾讯网页选区分类"
 FEISHU_TASK = "飞书网页选区分类"
+SHEET_ENTRIES = PROJECT / ".local" / "sheet-entries.json"
 
 
 def is_tencent_sheet_url(url):
@@ -55,24 +57,48 @@ def is_feishu_sheet_url(url):
         return False
 
 
+def load_sheet_entries():
+    """表格入口仅保存在 Git 已忽略的本机目录，不读取浏览器历史。"""
+    try:
+        entries = json.loads(SHEET_ENTRIES.read_text(encoding="utf-8"))
+        return entries if isinstance(entries, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_sheet_entry(provider, url, batch):
+    entries = load_sheet_entries()
+    entries[provider] = dict(url=url, batch=batch)
+    SHEET_ENTRIES.parent.mkdir(parents=True, exist_ok=True)
+    temporary = SHEET_ENTRIES.with_suffix(".tmp")
+    temporary.write_text(json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(SHEET_ENTRIES)
+
+
 class SheetSelectionDialog(simpledialog.Dialog):
-    def __init__(self, parent, title, provider="tencent"):
+    def __init__(self, parent, title, provider="tencent", initial=None, save_only=False):
         self.provider = provider
+        self.saved_entry = initial or {}
+        self.save_only = save_only
         super().__init__(parent, title)
 
     def body(self, parent):
         ttk.Label(parent, text="飞书表格链接" if self.provider == "feishu" else "腾讯表格链接").grid(row=0, column=0, sticky="w", padx=(0, 12), pady=6)
         self.url = ttk.Entry(parent, width=48)
         self.url.grid(row=0, column=1, sticky="ew", pady=6)
+        self.url.insert(0, self.saved_entry.get("url", ""))
         ttk.Label(parent, text="批次名（可选）").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=6)
         self.batch = ttk.Entry(parent, width=48)
         self.batch.grid(row=1, column=1, sticky="ew", pady=6)
+        self.batch.insert(0, self.saved_entry.get("batch", ""))
         ttk.Label(parent, text="例如 2026-11，用于区分输出目录。").grid(row=2, column=1, sticky="w")
+        ttk.Label(parent, text="设置一次后直接打开此入口；月份工作表和下载区间在网页中选择。",
+                  wraplength=390).grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
         return self.url
 
     def buttonbox(self):
         buttons = ttk.Frame(self, padding=(0, 4, 0, 8))
-        ttk.Button(buttons, text="打开网页", command=self.ok).pack(side="left", padx=6)
+        ttk.Button(buttons, text="保存设置" if self.save_only else "保存并打开", command=self.ok).pack(side="left", padx=6)
         ttk.Button(buttons, text="取消", command=self.cancel).pack(side="left", padx=6)
         buttons.pack()
         self.bind("<Return>", self.ok)
@@ -133,8 +159,10 @@ class TaskMenu:
 
         attachments = ttk.LabelFrame(tasks, text="文档附件下载与分类", padding=(10, 6))
         attachments.grid(sticky="ew", pady=(10, 0))
-        self.add_task(attachments, FEISHU_TASK, "复制含供应商的 K 到 W 区域，再点击下载。", self.feishu_sheet)
-        self.add_task(attachments, ONLINE_TASK, "在网页复制选区后，点击右侧按钮下载和分类。", self.online_sheet)
+        self.add_task(attachments, FEISHU_TASK, "记住表格入口；复制 K 到 W 后点击下载。", self.feishu_sheet,
+                      settings=lambda: self.sheet_entry("feishu", configure=True))
+        self.add_task(attachments, ONLINE_TASK, "记住表格入口；工作表和区间在网页选择。", self.online_sheet,
+                      settings=lambda: self.sheet_entry("tencent", configure=True))
         self.add_task(attachments, "本地 XLSX 附件分类", "选择已导出的 XLSX，提取并分类其中的附件。", self.local_xlsx)
 
         work = ttk.LabelFrame(body, text="当前任务", padding=12)
@@ -173,14 +201,18 @@ class TaskMenu:
         )
         ttk.Button(footer, text="打开输出目录", command=self.open_outputs).grid(row=0, column=1, sticky="e", padx=(12, 0))
 
-    def add_task(self, parent, label, description, action):
+    def add_task(self, parent, label, description, action, *, settings=None):
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=4)
         button = ttk.Button(row, text=label, width=23, style="Task.TButton", command=action)
         button.grid(row=0, column=0, sticky="w")
         self.buttons.append(button)
+        if settings:
+            settings_button = ttk.Button(row, text="入口设置", command=settings)
+            settings_button.grid(row=0, column=1, sticky="e", padx=(6, 0))
+            self.buttons.append(settings_button)
         ttk.Label(row, text=description, style="TaskHint.TLabel", wraplength=290).grid(
-            row=1, column=0, sticky="w", pady=(2, 3)
+            row=1, column=0, columnspan=2, sticky="w", pady=(2, 3)
         )
 
     def submit(self):
@@ -230,7 +262,34 @@ class TaskMenu:
     def feishu_sheet(self):
         self.online_sheet(provider="feishu")
 
+    def sheet_entry(self, provider, *, configure=False):
+        if self.process is not None:
+            return None
+        entry = load_sheet_entries().get(provider, {})
+        validator = is_feishu_sheet_url if provider == "feishu" else is_tencent_sheet_url
+        if not (isinstance(entry, dict) and isinstance(entry.get("url"), str) and validator(entry["url"])
+                and isinstance(entry.get("batch", ""), str) and len(entry.get("batch", "")) <= 40):
+            entry = {}
+        # 已保存时直接启动；只有首次设置或主动修改才显示链接输入框。
+        if entry and not configure:
+            return entry["url"], entry.get("batch", "")
+        label = FEISHU_TASK if provider == "feishu" else ONLINE_TASK
+        selection = SheetSelectionDialog(self.root, label + " · 入口设置", provider=provider,
+                                         initial=entry, save_only=configure).result
+        if selection is None:
+            return None
+        try:
+            save_sheet_entry(provider, *selection)
+        except OSError:
+            messagebox.showerror("入口保存失败", "请检查项目 .local 目录是否可写，保存后再打开任务。", parent=self.root)
+            return None
+        if configure:
+            self.status.set(f"{label}入口已保存，下次点击任务直接打开。")
+        return selection
+
     def online_sheet(self, provider="tencent"):
+        if self.process is not None:
+            return
         # 先检查当前环境，避免收集链接后才发现运行时未安装。
         bundled_node = Path(sys.executable).with_name("node.exe")
         node = str(bundled_node) if bundled_node.is_file() else shutil.which("node")
@@ -259,7 +318,7 @@ class TaskMenu:
             return
 
         label = FEISHU_TASK if provider == "feishu" else ONLINE_TASK
-        selection = SheetSelectionDialog(self.root, label, provider=provider).result
+        selection = self.sheet_entry(provider)
         if selection is None:
             return
         url, batch = selection
