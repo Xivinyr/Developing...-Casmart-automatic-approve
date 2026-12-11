@@ -33,11 +33,12 @@ export async function runAuthorized({ provider = 'tencent', args = process.argv.
   const batch = batchName.trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 40).replace(/^[. ]+|[. ]+$/g, '');
   const selectionOutput = batch ? path.join(project, 'outputs', '批次-' + batch) : path.join(project, 'outputs');
   const settings = config ? JSON.parse((await readFile(config,'utf8')).replace(/^\uFEFF/,'')) : {};
+  const wholeSheet = settings.clipboard_mode === 'whole_sheet';
   let selection;
   try {
     selection = selectionColumns(settings, startCol);
   } catch {
-    console.error('无法确认供应商列和附件列配置，请检查 supplier_column 和 columns。');
+    console.error('无法确认商品名称、供应商和附件列，请检查读取列设置。');
     process.exit(2);
   }
   const selectionArgs = [...(config ? ['--config', config] : []), '--supplier-column', selection.supplierColumn];
@@ -66,10 +67,13 @@ export async function runAuthorized({ provider = 'tencent', args = process.argv.
   const invoiceDir = path.join(local, 'invoice-downloads', crypto.randomUUID());
   const configArgs = config ? ['--config', config] : [];
   const selectionHints = {
-    clipboard_range_mismatch: feishu
+    clipboard_range_mismatch: wholeSheet ? '请从 A1 全选整张表（含表头），并检查商品名称、供应商和附件的读取列设置。' : feishu
       ? '请复制 ' + selection.startCol + ' 到 ' + selection.endCol + ' 的完整数据区域（包含供应商），再输入 c。'
       : '请手动复制完整的附件列，或 ' + selection.startCol + ' 到 ' + selection.endCol + ' 列后重试。',
     supplier_missing: '有商品缺少对应的供应商名称，请在原表补齐后重新复制。',
+    product_missing: '有记录缺少商品名称，请检查商品名称列设置或补齐原表；不会使用发票文件名代替。',
+    product_range_required: '本次选区未包含商品名称列，请复制包含商品名称和供应商的完整表格。',
+    clipboard_metadata_merge: '数据行中有横向合并或跨越表头的字段，无法确认商品与附件的对应关系，请检查原表。',
     supplier_range_required: '本次只复制了附件列，尚未包含供应商。请复制 ' + selection.startCol + ' 到 '
       + selection.endCol + ' 的完整数据区域（含 ' + selection.supplierColumn + ' 列供应商），再输入 c。',
     selection_has_no_attachments: '选区中没有可分类的商品附件或发票文件名。',
@@ -123,7 +127,11 @@ export async function runAuthorized({ provider = 'tencent', args = process.argv.
     await page.goto(sheetUrl.href, { waitUntil: 'domcontentloaded' });
     console.log((feishu ? '飞书' : '腾讯文档') + '附件任务目录：' + project);
     if (feishu) console.log('请在此独立浏览器登录，并确认已打开需要处理的月份工作表。');
-    if (selectionOnly) {
+    if (wholeSheet) {
+      console.log('请在表格中全选整张表（从 A1 含表头），按 Ctrl+C 后输入 c 下载。');
+      console.log('商品名称列：' + selection.productColumn + '；供应商列：' + selection.supplierColumn
+        + '；首条数据行：' + (settings.start_row ?? 2) + '。商品命名及签收核对以商品名称列为准。');
+    } else if (selectionOnly) {
       console.log(feishu
         ? '请手动选择 ' + selection.startCol + ' 到 ' + selection.endCol + ' 的完整数据区域（含 '
           + selection.supplierColumn + ' 列供应商），按 Ctrl+C 后输入 c 下载分类。供应商将写入清单供采购签收使用。'
@@ -177,14 +185,15 @@ export async function runAuthorized({ provider = 'tencent', args = process.argv.
       let sheets;
       try {
         sheets = prepareSelectionMetadata(JSON.parse(await readFile(prepared,'utf8')), selection, startRow,
-          { allowAttachmentsOnly: true, requireSupplier: feishu });
+          { allowAttachmentsOnly: true, requireSupplier: feishu, endRow: settings.end_row ?? null });
       } catch (error) {
         clipboardNeedsReview = true;
         console.log(selectionHints[error.code] || '无法核对本次选区，请重新复制。');
         continue;
       }
       const hasSupplier = sheets.some(sheet => sheet.cells.some(cell => cell.col === columnNumber(selection.supplierColumn)));
-      console.log(hasSupplier ? '已读取供应商和附件选区。' : '已读取附件选区，开始提取图片。');
+      console.log(wholeSheet ? '已读取商品名称、供应商和配置的附件列；已排除表头及其他列。'
+        : hasSupplier ? '已读取供应商和附件选区。' : '已读取附件选区，开始提取图片。');
       if (selectionOnly) console.log('已触发自动检查，正在核对本次选区的发票链接和下载控件。');
       const failures = await hydrateSelectionAssets(page, sheets);
       const captured = path.join(local,`capture-${crypto.randomUUID()}.json`);

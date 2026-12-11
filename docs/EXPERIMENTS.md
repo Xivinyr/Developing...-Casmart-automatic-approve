@@ -376,3 +376,25 @@ Windows / Python 3.12.15 / Node.js v24.22.3，`PYTHONUTF8=1` 下运行 `python -
 ### 线上授权验证
 
 本轮未执行真实登录、下载或报账操作。没有运行中的附件任务可供沿用入口；首次使用新设置仍需填一次链接，之后跨重启保留。实际站点使用待本人验收。
+
+## 2026-12-11 自定义读取列、整表复制与商品名称
+
+### 合成验证
+
+GUI 新增“读取列设置”，商品名称默认 A、供应商 K、四类附件 T/U/V/W，支持任意不同列、首条数据行和可选结束行。在线与本地 XLSX 共用本机 .local/attachment-columns.json；各任务生成独立配置快照，补票沿用启动时设置。GUI 在线任务采用 A1 起点的整表复制，表头和其他列在取图前排除。指定商品列时清单 product 和目录名保留该列原值，另存 product_column 来源；空商品名在分类落盘前报错，不退回发票名。独立 CLI 的旧四列/供应商选区仍兼容，旧批次不改写。
+
+Windows / Python 3.12.15 / Node.js v24.22.3。`PYTHONUTF8=1`，专用 Python 执行 `-B -m unittest discover -s tests -q`：Ran 212 tests in 6.004s / OK (skipped=50)，162 项通过，50 项既有业务浏览器用例按开关跳过。新增验证包括列号/重叠/行范围检查、GUI 设置保存与取消、本地 XLSX 传入列设置、配置快照冻结、真实 clipboard 入口的 A1/自定义发票列标记，以及商品末尾数字保留、不同发票名不参与签收匹配、商品名缺失时零输出。
+
+Node/浏览器共 19 个不同用例最终通过。先执行 whole_sheet、selection_metadata、task_input 共 12 项；再执行 feishu、auto_selection、selection_download、selection_invoices 共 7 项。调整整表配置不采用旧 requestedStart 后，whole_sheet 与 selection_metadata 的 9 项定向复验全部通过，不重复计数。测试使用 CASMART_TEST_PYTHON / TEST_PYTHON 指向专用环境，浏览器只访问被拦截的合成域名。
+
+新的 whole_sheet 端到端用例执行生产 Python HTML 解析/snapshot → JS 选区预检 → 真实 Chromium/Edge Fetch 取图 → Python 分类 → PDF 补齐 → 生产签收材料匹配。配置采用非连续 B/E/C/D/G/I，整表含改名表头、额外列/图片、商品纵向合并及跨商品的供应商合并。只发起 9 个配置图片请求，表头和无关资源零请求；下载/补票/再次补票均保留商品原名 T12 100 与另一个商品 304，行分组为 [2,3] 和 [4]。对应 PDF 使用完全不同文件名；真实 match_batch_plan 按原商品名成功，以发票名匹配失败。此验证只构造材料计划，没有线上上传或签收。
+
+缺商品名、缺供应商、漏列和数据行横向合并均在浏览器取图前停止；结束行能排除表尾并裁剪供应商合并。GUI 生产窗口的六类列输入、数据行和结束行、商品名提示已由 computer-use 实际检查。git diff --check 通过。未改动送审、签收点击规则或旧飞书脚本。
+
+### 真实腾讯导出验证
+
+本轮未执行。HTML/XLSX 及浏览器验证均为合成输入，不代表真实腾讯新导出成功。
+
+### 线上授权验证
+
+本轮未执行真实认证、文档下载、上传、送审或签收。新版已打开读取列设置，后续实际模板和网页剪贴板仍待本人使用验收；浏览器需提供 HTML 表格剪贴板。未读取旧 .feishu-edge-profile，未改写既有报账批次、凭证或实际附件。

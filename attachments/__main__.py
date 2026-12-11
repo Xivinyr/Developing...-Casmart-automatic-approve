@@ -4,9 +4,9 @@ from collections import Counter
 import json
 import traceback
 from pathlib import Path
-from .core import Asset, Cell, Sheet, classify, column, invoice_link_cells
+from .core import Asset, Cell, Sheet, AttachmentInputError, classify, column, invoice_link_cells
 from .xlsx import read_xlsx
-from .clipboard import ClipboardInputError, clipboard_sequence, read_html, read_manual_html, read_windows_html
+from .clipboard import ClipboardInputError, clipboard_sequence, read_html, read_manual_html, read_whole_sheet_html, read_windows_html
 
 
 CLIPBOARD_MESSAGES = {
@@ -23,6 +23,9 @@ CLIPBOARD_MESSAGES = {
     'clipboard_invalid_attachment': '复制内容的内嵌附件格式异常，请重新复制选区或导出 XLSX。',
     'clipboard_not_supported': '当前系统无法读取 Windows 表格剪贴板，请导出 XLSX。',
     'manual_range_mismatch': '手动选区列数无法对应。请复制 T 到 W 附件列，或 K 到 W 供应商及附件列。',
+    'whole_sheet_columns_required': '全选复制需要先设置商品名称列和供应商列。',
+    'whole_sheet_columns_missing': '复制的列数不足以覆盖设置的列。请从 A1 全选整张表（含表头），并检查读取列设置。',
+    'clipboard_selection_too_large': '复制的表格过大，请去掉整表尾部无用的空行或空列后重试。',
 }
 
 REVIEW_HINTS = {
@@ -54,7 +57,7 @@ def report_summary(root, report, human=False):
         suppliers = sum(bool(record.get('supplier')) and not record.get('supplier_conflict') for record in records)
         print(f'已记录供应商：{suppliers}/{len(records)} 条商品。')
         if suppliers < len(records):
-            print('采购签收需要供应商信息；请复制包含供应商的完整选区（默认 K 到 W），或用原采购表补齐该批次。')
+            print('采购签收需要供应商信息；请核对读取列设置并复制包含商品名称和供应商的整表，或用原采购表补齐该批次。')
     if saved:
         print('已保存：' + '，'.join(f'{label} {count}' for label, count in saved.items()))
     if missing:
@@ -146,7 +149,9 @@ def main():
             raw = read_windows_html() if args.after_sequence is None else read_windows_html(args.after_sequence)
         else:
             raw = Path(args.input).read_bytes()
-        if args.manual_selection:
+        if config.get('clipboard_mode') == 'whole_sheet':
+            sheets = read_whole_sheet_html(raw, config)
+        elif args.manual_selection:
             sheets = read_manual_html(raw, args.start_row, config)
         else:
             sheets = read_html(raw, args.start_row, column(args.start_col),
@@ -171,6 +176,9 @@ if __name__ == '__main__':
     try: raise SystemExit(main())
     except ClipboardInputError as exc:
         print(CLIPBOARD_MESSAGES.get(exc.code, '无法读取表格选区，请重新复制或导出 XLSX。'))
+        raise SystemExit(2)
+    except AttachmentInputError as exc:
+        print(str(exc))
         raise SystemExit(2)
     except Exception as exc:
         # 原始异常可能含有 URL / 文档内容，终端只给出类型。

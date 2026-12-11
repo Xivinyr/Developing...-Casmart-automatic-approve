@@ -9,23 +9,83 @@ export function selectionColumns(settings = {}, requestedStart = 'T') {
   const supplierColumn = String(settings.supplier_column ?? 'K').toUpperCase();
   const attachmentColumns = Object.keys(settings.columns ?? { T: '', U: '', V: '', W: '' })
     .map(column => column.toUpperCase());
-  const columns = [requestedStart.toUpperCase(), supplierColumn, ...attachmentColumns]
+  const productColumn = settings.product_column ? String(settings.product_column).toUpperCase() : null;
+  const wholeSheet = settings.clipboard_mode === 'whole_sheet';
+  const columns = [...(wholeSheet ? [] : [requestedStart.toUpperCase()]), supplierColumn, ...attachmentColumns, ...(productColumn ? [productColumn] : [])]
     .map(label => ({ label, number: columnNumber(label) }));
   if (!attachmentColumns.length || columns.some(column => !column.number || column.number > 16384)
-      || attachmentColumns.includes(supplierColumn)) {
+      || attachmentColumns.includes(supplierColumn) || (wholeSheet && !productColumn)
+      || (productColumn && (productColumn === supplierColumn || attachmentColumns.includes(productColumn)))) {
     throw failure('invalid_selection_config');
   }
   columns.sort((a, b) => a.number - b.number);
   return {
-    startCol: columns[0].label, endCol: columns.at(-1).label, supplierColumn,
+    startCol: wholeSheet ? 'A' : columns[0].label, endCol: columns.at(-1).label, supplierColumn,
     attachmentColumns: attachmentColumns.map(columnNumber),
+    ...(productColumn ? { productColumn } : {}), ...(wholeSheet ? { wholeSheet: true } : {}),
   };
 }
 
+function prepareWholeSheet(sheet, range, startRow, endRow) {
+  const product = columnNumber(range.productColumn), supplier = columnNumber(range.supplierColumn);
+  const attachments = new Set(range.attachmentColumns), wanted = new Set([product, supplier, ...attachments]);
+  let firstRow = Infinity, width = 0;
+  const rows = new Set();
+  let hasAttachments = false;
+  for (const cell of sheet.cells) {
+    firstRow = Math.min(firstRow, cell.row);
+    width = Math.max(width, cell.col);
+    if (cell.row < startRow || (endRow && cell.row > endRow)
+        || (cell.col !== product && !attachments.has(cell.col)) || (!cell.text.trim() && !cell.assets.length)) continue;
+    rows.add(cell.row);
+    if (attachments.has(cell.col)) hasAttachments = true;
+  }
+  for (const [r1, c1, r2, c2] of sheet.merges) {
+    width = Math.max(width, c2);
+    if (!rows.has(r1) || c1 !== c2 || (!attachments.has(c1) && c1 !== product)) continue;
+    for (let row = r1; row <= Math.min(r2, endRow || r2); row++) rows.add(row);
+  }
+  if (firstRow !== 1 || width < Math.max(...wanted) || startRow < 2) throw failure('clipboard_range_mismatch');
+  if (!hasAttachments) throw failure('selection_has_no_attachments');
+  const lastRow = [...rows].reduce((last, row) => Math.max(last, row), 0);
+  if ((lastRow - startRow + 1) * wanted.size > 1000000) throw failure('clipboard_range_mismatch');
+
+  // 整表里可有任意额外列；只保留数据行的商品名、供应商和配置附件，表头与其他资源均不下载。
+  const cells = sheet.cells.filter(cell => cell.row >= startRow && cell.row <= lastRow && wanted.has(cell.col));
+  const positions = new Set(), values = new Map();
+  for (const cell of cells) {
+    const key = cell.row + ':' + cell.col;
+    if (positions.has(key)) throw failure('clipboard_range_mismatch');
+    positions.add(key);
+    values.set(key, cell);
+  }
+  const merges = sheet.merges.filter(([r1, c1, r2, c2]) =>
+    r2 >= startRow && r1 <= lastRow && [...wanted].some(col => c1 <= col && col <= c2));
+  for (const [r1, c1, r2, c2] of merges) {
+    if (r1 < startRow || c1 !== c2) throw failure('clipboard_metadata_merge');
+    for (let row = r1; row <= Math.min(r2, lastRow); row++) positions.add(row + ':' + c1);
+  }
+  for (let row = startRow; row <= lastRow; row++) {
+    for (const col of wanted) if (!positions.has(row + ':' + col)) throw failure('clipboard_range_mismatch');
+  }
+  const textAt = (row, col) => {
+    const merge = merges.find(([r1, c1, r2]) => c1 === col && r1 <= row && row <= r2);
+    return values.get((merge?.[0] ?? row) + ':' + col)?.text.trim();
+  };
+  for (const row of rows) {
+    if (!textAt(row, product)) throw failure('product_missing');
+    if (!textAt(row, supplier)) throw failure('supplier_missing');
+  }
+  return { ...sheet, merges: merges.map(([r1, c1, r2, c2]) => [r1, c1, Math.min(r2, lastRow), c2]),
+    cells: cells.map(cell => attachments.has(cell.col) ? cell : { ...cell, assets: [] }) };
+}
+
 export function prepareSelectionMetadata(sheets, range, startRow = 2,
-  { allowAttachmentsOnly = false, requireSupplier = false } = {}) {
+  { allowAttachmentsOnly = false, requireSupplier = false, endRow = null } = {}) {
+  if (range.wholeSheet) return sheets.map(sheet => prepareWholeSheet(sheet, range, startRow, endRow));
   const fullLeft = columnNumber(range.startCol), fullRight = columnNumber(range.endCol);
   const supplier = columnNumber(range.supplierColumn);
+  const product = range.productColumn ? columnNumber(range.productColumn) : null;
   const attachmentColumns = new Set(range.attachmentColumns);
   return sheets.map(sheet => {
     const firstCol = Math.min(...sheet.cells.map(cell => cell.col));
@@ -33,6 +93,7 @@ export function prepareSelectionMetadata(sheets, range, startRow = 2,
       && !sheet.cells.some(cell => cell.col === supplier);
     // 飞书批次用于采购签收时必须同时取得供应商，不能只下载四列附件后才发现缺字段。
     if (requireSupplier && attachmentsOnly) throw failure('supplier_range_required');
+    if (product && attachmentsOnly) throw failure('product_range_required');
     const left = attachmentsOnly ? Math.min(...attachmentColumns) : fullLeft;
     const right = attachmentsOnly ? Math.max(...attachmentColumns) : fullRight;
     const lastRow = Math.max(0, ...sheet.cells.map(cell => cell.row), ...sheet.merges.map(merge => merge[2]));
@@ -72,13 +133,18 @@ export function prepareSelectionMetadata(sheets, range, startRow = 2,
       const merge = sheet.merges.find(([r1, c1, r2, c2]) => r1 <= row && row <= r2 && c1 <= supplier && supplier <= c2);
       const key = merge ? merge[0] + ':' + merge[1] : row + ':' + supplier;
       if (!cells.get(key)?.text.trim()) throw failure('supplier_missing');
+      if (product) {
+        const merged = sheet.merges.find(([r1, c1, r2, c2]) => r1 <= row && row <= r2 && c1 <= product && product <= c2);
+        const productKey = merged ? merged[0] + ':' + merged[1] : row + ':' + product;
+        if (!cells.get(productKey)?.text.trim()) throw failure('product_missing');
+      }
     }
 
     // 中间列只用于保证选区坐标。下载及保存阶段仅保留供应商文字和附件列。
     return {
       ...sheet,
-      cells: sheet.cells.filter(cell => cell.col === supplier || attachmentColumns.has(cell.col))
-        .map(cell => cell.col === supplier ? { ...cell, assets: [] } : cell),
+      cells: sheet.cells.filter(cell => cell.col === product || cell.col === supplier || attachmentColumns.has(cell.col))
+        .map(cell => cell.col === supplier || cell.col === product ? { ...cell, assets: [] } : cell),
     };
   });
 }

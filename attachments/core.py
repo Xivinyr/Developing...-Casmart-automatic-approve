@@ -12,6 +12,10 @@ from pathlib import Path
 from .invoices import index_invoices, invoice_key, read_invoice
 
 
+class AttachmentInputError(ValueError):
+    """只包含可公开解释的配置或字段错误，不携带表格正文。"""
+
+
 @dataclass
 class Asset:
     source: str
@@ -174,6 +178,16 @@ def _save_file(data, label, root, folder, record, seen):
 
 def classify(sheets, output, config=None, fetch=None, invoice_dir=None):
     config = DEFAULT | (config or {})
+    # 指定商品名称列后绝不退回发票名；在写文件前检查，补票/XLSX 也执行同一规则。
+    if config['product_column']:
+        product_col = column(config['product_column'])
+        for sheet in sheets:
+            cols = attachment_columns(sheet, config)
+            end = config['end_row'] or max([r for r, c in sheet.cells] + [m[2] for m in sheet.merges] + [1])
+            for row in range(config['start_row'], end + 1):
+                if (any(sheet.cell(row, c).text.strip() or sheet.cell(row, c).assets for c in cols)
+                        and not sheet.cell(row, product_col).text.strip()):
+                    raise AttachmentInputError('有附件的记录缺少商品名称，请补齐商品名称列后重新下载；不会使用发票文件名代替。')
     # 每次独立目录 + 排他创建文件，任何重跑均不覆盖上次结果。
     root = Path(output) / ('run-' + time.strftime('%Y%m%d-%H%M%S') + '-' + __import__('uuid').uuid4().hex[:8])
     root.mkdir(parents=True, exist_ok=False)
@@ -208,6 +222,8 @@ def classify(sheets, output, config=None, fetch=None, invoice_dir=None):
             explicit_sources = set()
             invoice_names = {}
             rec = {'sheet_index':si, 'row':origin, 'rows':rows, 'product':name, 'files':[]}
+            if pc:
+                rec['product_column'] = config['product_column']
             if supplier_col:
                 # 供应商信息保留在记录中，仍以商品或记录列作为附件的归属边界。
                 suppliers = {" ".join(sheet.cell(r, supplier_col).text.split()) for r in rows} - {""}

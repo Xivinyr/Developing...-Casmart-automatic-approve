@@ -107,7 +107,7 @@ def fragment(raw):
 
 
 class TableParser(HTMLParser):
-    def __init__(self, start_row=2, start_col=20, expected_end=None):
+    def __init__(self, start_row=2, start_col=20, expected_end=None, *, single_table=False, max_cells=None):
         super().__init__(convert_charrefs=True)
         self.sheet = Sheet('clipboard')
         self.row = start_row-1
@@ -118,10 +118,12 @@ class TableParser(HTMLParser):
         self.start_row = start_row
         self.expected_end = expected_end
         self.tables = 0
+        self.single_table = single_table
+        self.max_cells = max_cells
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag == 'table' and self.expected_end:
+        if tag == 'table' and (self.expected_end or self.single_table):
             self.tables += 1
             if self.tables > 1:
                 raise ClipboardInputError('clipboard_range_mismatch')
@@ -138,6 +140,8 @@ class TableParser(HTMLParser):
                 raise ClipboardInputError('clipboard_invalid_span') from None
             if not 1 <= rs <= 10000 or not 1 <= cs <= 16384:
                 raise ClipboardInputError('clipboard_invalid_span')
+            if self.max_cells and len(self.sheet.cells) + len(self.occupied) + rs * cs > self.max_cells:
+                raise ClipboardInputError('clipboard_selection_too_large')
             if self.expected_end:
                 last_row, last_col = self.expected_end
                 if (self.row < self.start_row or self.row + rs - 1 > last_row or self.col + cs - 1 > last_col
@@ -173,13 +177,14 @@ class TableParser(HTMLParser):
         if self.current is not None: self.current.text += data
 
 
-def read_html(raw, start_row=2, start_col=20, *, expected_end=None, trim_trailing_empty=False):
+def read_html(raw, start_row=2, start_col=20, *, expected_end=None, trim_trailing_empty=False,
+              single_table=False, max_cells=None):
     if expected_end:
         rows = expected_end[0] - start_row + 1
         cols = expected_end[1] - start_col + 1
         if min(start_row, start_col, rows, cols) < 1 or rows * cols > 65536:
             raise ClipboardInputError('clipboard_range_mismatch')
-    parser = TableParser(start_row, start_col, expected_end)
+    parser = TableParser(start_row, start_col, expected_end, single_table=single_table, max_cells=max_cells)
     try:
         parser.feed(fragment(raw))
     except AssertionError:
@@ -211,6 +216,9 @@ def read_manual_html(raw, start_row=2, config=None):
     left, right = min(attachment_cols), max(attachment_cols)
     supplier = column(config["supplier_column"] or "K")
     ranges = [(left, right), (min(left, supplier), max(right, supplier))]
+    if config["product_column"]:
+        product_col = column(config["product_column"])
+        ranges.insert(0, (min(left, supplier, product_col), max(right, supplier, product_col)))
     preview, = read_html(raw, start_row, 1)
     width = max([col for _row, col in preview.cells] + [merge[3] for merge in preview.merges])
     last_row = max([row for row, _col in preview.cells] + [merge[2] for merge in preview.merges])
@@ -218,3 +226,18 @@ def read_manual_html(raw, start_row=2, config=None):
         if width == last_col - first_col + 1:
             return read_html(raw, start_row, first_col, expected_end=(last_row, last_col))
     raise ClipboardInputError("manual_range_mismatch")
+
+
+def read_whole_sheet_html(raw, config=None):
+    """整表复制从 A1 定位，额外列和表头可保留；不再按复制宽度猜左起列。"""
+    config = DEFAULT | (config or {})
+    if not config["product_column"] or not config["supplier_column"]:
+        raise ClipboardInputError("whole_sheet_columns_required")
+    columns = [column(config["product_column"]), column(config["supplier_column"]),
+               *(column(label) for label in config["columns"])]
+    sheets = read_html(raw, 1, 1, trim_trailing_empty=True, single_table=True, max_cells=1000000)
+    sheet, = sheets
+    width = max([col for row, col in sheet.cells] + [merge[3] for merge in sheet.merges])
+    if min(columns) < 1 or width < max(columns):
+        raise ClipboardInputError("whole_sheet_columns_missing")
+    return sheets

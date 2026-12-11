@@ -1,5 +1,6 @@
 """飞书知识库链接与桌面入口；使用模拟启动，不访问真实表格。"""
 from pathlib import Path
+import json
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -13,6 +14,9 @@ class FeishuMenuTests(TestCase):
         settings = patch.object(main, "SHEET_ENTRIES", self.entries_path)
         settings.start()
         self.addCleanup(settings.stop)
+        columns = patch.object(main, "COLUMN_SETTINGS", Path(directory.name) / "attachment-columns.json")
+        columns.start()
+        self.addCleanup(columns.stop)
 
     def menu(self):
         menu = main.TaskMenu.__new__(main.TaskMenu)
@@ -54,7 +58,10 @@ class FeishuMenuTests(TestCase):
              patch.object(main, "SheetSelectionDialog") as dialog:
             restarted.feishu_sheet()
         dialog.assert_not_called()
-        self.assertEqual(restarted.start.call_args.args[0], args)
+        restarted_args = restarted.start.call_args.args[0]
+        self.assertEqual(restarted_args[:4] + restarted_args[5:], args[:4] + args[5:])
+        self.assertEqual(json.loads(Path(restarted_args[4]).read_text(encoding="utf-8")),
+                         json.loads(Path(args[4]).read_text(encoding="utf-8")))
 
     def test_edit_entry_prefills_existing_values_and_preserves_other_provider(self):
         main.save_sheet_entry("feishu", "https://team.feishu.cn/wiki/old?sheet=old", "旧批次")

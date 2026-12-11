@@ -13,14 +13,15 @@ from urllib.parse import urlsplit
 
 from task_runtime import console_python, resolve_selenium_python
 from gui_tasks import DesktopTask
+from attachment_settings import CATEGORIES, DEFAULT_COLUMNS, create_task_config, load_columns, save_columns, validate_columns
 
 
 PROJECT = Path(__file__).resolve().parent
-CONFIG = PROJECT / "config.example.json"
 OUTPUTS = PROJECT / "outputs"
 ONLINE_TASK = "腾讯网页选区分类"
 FEISHU_TASK = "飞书网页选区分类"
 SHEET_ENTRIES = PROJECT / ".local" / "sheet-entries.json"
+COLUMN_SETTINGS = PROJECT / ".local" / "attachment-columns.json"
 
 
 def is_tencent_sheet_url(url):
@@ -92,7 +93,7 @@ class SheetSelectionDialog(simpledialog.Dialog):
         self.batch.grid(row=1, column=1, sticky="ew", pady=6)
         self.batch.insert(0, self.saved_entry.get("batch", ""))
         ttk.Label(parent, text="例如 2026-11，用于区分输出目录。").grid(row=2, column=1, sticky="w")
-        ttk.Label(parent, text="设置一次后直接打开此入口；月份工作表和下载区间在网页中选择。",
+        ttk.Label(parent, text="设置一次后直接打开此入口；月份工作表在网页切换，下载时全选整张表。",
                   wraplength=390).grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
         return self.url
 
@@ -118,6 +119,53 @@ class SheetSelectionDialog(simpledialog.Dialog):
             return False
         self.result = url, batch
         return True
+
+
+class ColumnSettingsDialog(simpledialog.Dialog):
+    def __init__(self, parent, settings):
+        self.settings = settings
+        super().__init__(parent, "读取列设置 · 全部附件任务通用")
+
+    def body(self, parent):
+        ttk.Label(parent, text="填写原表中的列字母；在网页全选整张表（从 A1 含表头）后复制。",
+                  wraplength=440).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        fields = [("product_column", "商品名称列", self.settings["product_column"]),
+                  ("supplier_column", "供应商列", self.settings["supplier_column"])]
+        mapping = {category: label for label, category in self.settings["columns"].items()}
+        fields += [(category, category + "列", mapping[category]) for category in CATEGORIES]
+        fields += [("start_row", "首条数据行", self.settings["start_row"]),
+                   ("end_row", "结束行（留空自动）", self.settings["end_row"] or "")]
+        self.entries = {}
+        for row, (key, label, value) in enumerate(fields, 1):
+            ttk.Label(parent, text=label + "：").grid(row=row, column=0, sticky="w", padx=(0, 16), pady=4)
+            entry = ttk.Entry(parent, width=22)
+            entry.insert(0, value)
+            entry.grid(row=row, column=1, sticky="ew", pady=4)
+            self.entries[key] = entry
+        ttk.Label(parent, text="商品名称用于清单命名和签收核对。发票文件名只用于匹配 PDF。\n"
+                  "首条数据行默认 2；如表头有多行，可调整。设置保存后在下次任务生效。",
+                  wraplength=440).grid(row=len(fields) + 1, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        return self.entries["product_column"]
+
+    def validate(self):
+        values = {key: entry.get().strip() for key, entry in self.entries.items()}
+        try:
+            settings = dict(product_column=values["product_column"], supplier_column=values["supplier_column"],
+                            start_row=int(values["start_row"]), end_row=int(values["end_row"]) if values["end_row"] else None,
+                            columns={values[category]: category for category in CATEGORIES})
+            self.result = validate_columns(settings)
+        except ValueError as exc:
+            messagebox.showwarning("读取列设置不正确", str(exc), parent=self)
+            return False
+        return True
+
+    def buttonbox(self):
+        buttons = ttk.Frame(self, padding=(0, 8))
+        ttk.Button(buttons, text="保存设置", command=self.ok).pack(side="left", padx=6)
+        ttk.Button(buttons, text="取消", command=self.cancel).pack(side="left", padx=6)
+        buttons.pack()
+        self.bind("<Return>", self.ok)
+        self.bind("<Escape>", self.cancel)
 
 
 class TaskMenu:
@@ -159,11 +207,12 @@ class TaskMenu:
 
         attachments = ttk.LabelFrame(tasks, text="文档附件下载与分类", padding=(10, 6))
         attachments.grid(sticky="ew", pady=(10, 0))
-        self.add_task(attachments, FEISHU_TASK, "记住表格入口；复制 K 到 W 后点击下载。", self.feishu_sheet,
+        self.add_task(attachments, FEISHU_TASK, "全选并复制整张表，按设置的列下载。", self.feishu_sheet,
                       settings=lambda: self.sheet_entry("feishu", configure=True))
-        self.add_task(attachments, ONLINE_TASK, "记住表格入口；工作表和区间在网页选择。", self.online_sheet,
+        self.add_task(attachments, ONLINE_TASK, "全选复制，保留商品名与供应商供签收。", self.online_sheet,
                       settings=lambda: self.sheet_entry("tencent", configure=True))
-        self.add_task(attachments, "本地 XLSX 附件分类", "选择已导出的 XLSX，提取并分类其中的附件。", self.local_xlsx)
+        self.add_task(attachments, "本地 XLSX 附件分类", "在线和 XLSX 共用右侧的读取列设置。", self.local_xlsx,
+                      settings=self.configure_columns, settings_label="读取列设置")
 
         work = ttk.LabelFrame(body, text="当前任务", padding=12)
         work.grid(row=2, column=1, sticky="nsew")
@@ -201,14 +250,14 @@ class TaskMenu:
         )
         ttk.Button(footer, text="打开输出目录", command=self.open_outputs).grid(row=0, column=1, sticky="e", padx=(12, 0))
 
-    def add_task(self, parent, label, description, action, *, settings=None):
+    def add_task(self, parent, label, description, action, *, settings=None, settings_label="入口设置"):
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=4)
         button = ttk.Button(row, text=label, width=23, style="Task.TButton", command=action)
         button.grid(row=0, column=0, sticky="w")
         self.buttons.append(button)
         if settings:
-            settings_button = ttk.Button(row, text="入口设置", command=settings)
+            settings_button = ttk.Button(row, text=settings_label, command=settings)
             settings_button.grid(row=0, column=1, sticky="e", padx=(6, 0))
             self.buttons.append(settings_button)
         ttk.Label(row, text=description, style="TaskHint.TLabel", wraplength=290).grid(
@@ -253,14 +302,42 @@ class TaskMenu:
         if not source.is_file() or source.suffix.lower() != ".xlsx":
             messagebox.showwarning("请选择 XLSX 表格", "请选择导出的 .xlsx 文件。", parent=self.root)
             return
+        config = self.attachment_config()
+        if config is None:
+            return
         self.start(
-            [str(console_python()), "-m", "attachments", "xlsx", str(source), "--config", str(CONFIG),
+            [str(console_python()), "-m", "attachments", "xlsx", str(source), "--config", str(config),
              "--output", str(OUTPUTS)],
             "本地 XLSX 附件分类", attachment=True,
         )
 
     def feishu_sheet(self):
         self.online_sheet(provider="feishu")
+
+    def configure_columns(self):
+        if self.process is not None:
+            return
+        try:
+            settings = load_columns(COLUMN_SETTINGS)
+        except (OSError, ValueError):
+            settings = DEFAULT_COLUMNS
+        result = ColumnSettingsDialog(self.root, settings).result
+        if result is None:
+            return
+        try:
+            save_columns(COLUMN_SETTINGS, result)
+        except OSError:
+            messagebox.showerror("保存失败", "无法保存读取列设置，请检查项目 .local 目录是否可写。", parent=self.root)
+            return
+        self.status.set("读取列设置已保存。下次任务请从 A1 全选复制，清单以商品名称列为准。")
+
+    def attachment_config(self):
+        try:
+            return create_task_config(load_columns(COLUMN_SETTINGS), PROJECT / ".local")
+        except (OSError, ValueError) as exc:
+            message = str(exc) if isinstance(exc, ValueError) else "无法保存任务配置，请检查项目 .local 目录。"
+            messagebox.showerror("读取列设置不可用", message, parent=self.root)
+            return None
 
     def sheet_entry(self, provider, *, configure=False):
         if self.process is not None:
@@ -322,8 +399,11 @@ class TaskMenu:
         if selection is None:
             return
         url, batch = selection
+        config = self.attachment_config()
+        if config is None:
+            return
         script = "feishu.mjs" if provider == "feishu" else "authorized.mjs"
-        args = [node, str(PROJECT / "browser" / script), url, str(console_python()), str(CONFIG), "T"]
+        args = [node, str(PROJECT / "browser" / script), url, str(console_python()), str(config), "A"]
         if batch:
             args.append(batch)
         args.append("--selection-only")
@@ -434,7 +514,7 @@ class TaskMenu:
         self.progress.stop()
         kind = request["kind"]
         if kind == "attachment_command":
-            self.instruction.set("在浏览器选中数据区域并按 Ctrl+C，然后点击“下载已复制选区”。下载完成后可继续复制或补齐发票。")
+            self.instruction.set("在表格中全选整张表（从 A1 含表头）并按 Ctrl+C，然后点击“下载已复制选区”。读取列设置在下次任务生效。")
             self.action("下载已复制选区", "c")
             self.action("补齐发票", "p")
             self.action("结束附件任务", "q")
