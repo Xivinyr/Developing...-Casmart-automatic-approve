@@ -98,6 +98,50 @@ class ColumnTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(ClipboardInputError):
                 read_whole_sheet_html(raw, config)
 
+    def test_prepare_ignores_unselected_data_and_stores_inline_images_once(self):
+        invalid = '<img src="data:bad">'
+        embedded = base64.b64encode(PNG).decode()
+        header = '<tr><th colspan="9">表头' + invalid + '</th></tr>'
+        fields = ['其他列' + invalid, '商品 102' + invalid, f'<img src="data:image/png;base64,{embedded}">',
+                  '', '供应商甲' + invalid, '', '票.pdf', '', '']
+        data = '<tr>' + ''.join(f'<td>{text}</td>' for text in fields) + '</tr>'
+        footer = '<tr>' + '<td>范围外' + invalid + '</td>' * 9 + '</tr>'
+        sheets = read_whole_sheet_html('<table>' + header + data + footer + '</table>', dict(SETTINGS, end_row=2))
+        prepared = app.snapshot(sheets)
+        text = json.dumps(prepared, ensure_ascii=False)
+        self.assertTrue(all(value not in text for value in ('表头', '范围外', '其他列', 'data:')))
+        self.assertEqual(text.count(embedded), 1)
+        sheet, = app.from_snapshot(prepared)
+        self.assertEqual(sheet.cell(2, 3).assets[0].data, PNG)
+        self.assertEqual(sheet.cell(2, 2).text, '商品 102')
+        self.assertEqual(sheet.cell(2, 5).text, '供应商甲')
+        self.assertEqual({col for row, col in sheet.cells if row == 2}, {2, 3, 4, 5, 7, 9})
+
+    def test_bad_inline_data_in_selected_attachment_is_still_rejected(self):
+        row = '<td></td>' * 2 + '<td><img src="data:bad"></td>' + '<td></td>' * 6
+        html = '<table><tr><th colspan="9">标题</th></tr><tr>' + row + '</tr></table>'
+        with self.assertRaisesRegex(ClipboardInputError, 'clipboard_invalid_attachment'):
+            read_whole_sheet_html(html, SETTINGS)
+
+    def test_sparse_sheet_retains_merged_attachments_and_supplier_within_range(self):
+        sheet = Sheet('合成', {(2, 2): Cell('共同商品'), (2, 5): Cell('供应商甲'),
+                    (2, 3): Cell(assets=[Asset('inline', PNG)]), (1048576, 14): Cell('无关尾行')},
+                    [(2, 3, 5, 3), (2, 2, 5, 2), (2, 5, 5, 5)])
+        with TemporaryDirectory() as temp:
+            _, report = classify(iter([sheet]), temp, dict(SETTINGS, start_row=3, end_row=4))
+            record, = report['records']
+            self.assertEqual((record['rows'], record['row'], record['supplier']), ([3, 4], 2, '供应商甲'))
+            self.assertEqual((report['saved'], report['duplicates']), (1, 1))
+
+    def test_overlapping_merges_or_missing_names_in_later_sheet_leave_no_output(self):
+        valid = Sheet('合成', {(2, 2): Cell('商品')})
+        for sheet in (Sheet('缺名', {(5, 3): Cell('附件')}),
+                      Sheet('重叠', merges=[(2, 5, 4, 5), (4, 5, 6, 5)])):
+            with self.subTest(name=sheet.name), TemporaryDirectory() as temp:
+                with self.assertRaises(AttachmentInputError):
+                    classify([valid, sheet], temp, SETTINGS)
+                self.assertEqual(list(Path(temp).iterdir()), [])
+
     def test_product_name_with_digits_wins_over_invoice_name_and_matches_receipt(self):
         name = '商品名称原值 T12 100'
         cells = {(2, 2): Cell(name), (2, 5): Cell('供应商甲')}

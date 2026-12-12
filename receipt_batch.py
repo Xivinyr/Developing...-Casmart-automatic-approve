@@ -2,8 +2,8 @@
 from collections import Counter
 from dataclasses import replace
 
-from order_list import product_key
-from receipt_materials import build_supplier_plan, record_supplier
+from attachments.core import product_key
+from receipt_materials import build_supplier_plan, record_product, record_supplier
 
 
 # 签收仅忽略分页位置输入框；筛选、排序和每页条数仍参与范围核对。
@@ -95,18 +95,20 @@ return [row.innerText, header, button.getAttribute('href') || '',
 def match_batch_plan(manifest, report, supplier, products, used=()):
     """商品名和同名记录数均须完整对应；成功处理过的记录不再复用。"""
     supplier = product_key(supplier)
-    if not products or any(not product_key(name) for name in products):
+    if not supplier:
+        return None, (), '未读到供应商'
+    if not products or any(product_key(name) in ('', '未识别商品') for name in products):
         return None, (), '未读到完整商品明细'
     available = [(index, record) for index, record in enumerate(report['records'])
                  if index not in used and record_supplier(record) == supplier]
     if not available:
         return None, (), '本批次没有该供应商尚未处理的材料'
     wanted = Counter(product_key(name) for name in products)
-    present = Counter(product_key(record.get('product', '')) for _, record in available)
+    present = Counter(record_product(record) for _, record in available)
     if any(present[name] != count for name, count in wanted.items()):
         names = '、'.join(f'{name}×{count}' for name, count in present.items())
         return None, (), f'商品名称或同名记录数与本批次不一致（清单待处理：{names}）'
-    selected = [(index, record) for index, record in available if product_key(record.get('product', '')) in wanted]
+    selected = [(index, record) for index, record in available if record_product(record) in wanted]
     subset = dict(report, records=[record for _, record in selected])
     plan = build_supplier_plan(manifest, subset, supplier)
     return replace(plan, web_products=tuple(map(product_key, products))), tuple(index for index, _ in selected), ''

@@ -132,6 +132,12 @@ test('商品名缺失、供应商缺失、漏列及横向合并在下载之前�
     const narrow = structuredClone(raw);
     narrow[0].cells = narrow[0].cells.filter(cell => cell.col < 9);
     assert.throws(() => prepareSelectionMetadata(narrow, range), { code: 'clipboard_range_mismatch' });
+    const conflicting = structuredClone(raw);
+    conflicting[0].cells.push({ row: 3, col: 5, text: '另一个供应商', assets: [] });
+    assert.throws(() => prepareSelectionMetadata(conflicting, range), { code: 'clipboard_metadata_merge' });
+    const gap = structuredClone(raw);
+    gap[0].cells = gap[0].cells.filter(cell => cell.row !== 3 || cell.col !== 4);
+    assert.throws(() => prepareSelectionMetadata(gap, range), { code: 'clipboard_range_mismatch' });
     const horizontal = structuredClone(raw);
     horizontal[0].merges.push([2, 2, 2, 3]);
     assert.throws(() => prepareSelectionMetadata(horizontal, range), { code: 'clipboard_metadata_merge' });

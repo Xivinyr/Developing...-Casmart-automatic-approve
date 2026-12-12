@@ -344,6 +344,17 @@ class ReceiptBrowserTests(unittest.TestCase):
                     self.execute(browser)
                 self.assertEqual(self.events(), [["open", SUPPLIER]])
 
+    def test_supplier_heading_and_detail_table_must_agree(self):
+        browser = self.start("split")
+        browser.open_receipt(browser.first_entry())
+        self.driver.execute_script("""
+            document.querySelector('.el-dialog').insertAdjacentHTML('afterbegin',
+                '<p>供应商：合成供应商乙</p>');
+        """)
+        with self.assertRaisesRegex(ReceiptStopped, "多个供应商"):
+            browser.inspect_details()
+        self.assertEqual(self.events(), [["open", SUPPLIER]])
+
     def test_supplier_changed_after_upload_is_not_signed(self):
         browser = self.start("single")
         original = browser.upload

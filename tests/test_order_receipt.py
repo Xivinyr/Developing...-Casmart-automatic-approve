@@ -1,5 +1,8 @@
 """签收匹配仅使用分类器生成的合成材料和商品。"""
 import base64
+import os
+import subprocess
+import sys
 from contextlib import redirect_stdout
 from copy import deepcopy
 from io import StringIO
@@ -165,10 +168,13 @@ class ReceiptTests(unittest.TestCase):
         browser.inspect_details.return_value=(SUPPLIER,(PRODUCT,OTHER))
         for record in self.report["records"]:
             record["supplier"]=SUPPLIER
+        browser.upload.side_effect = lambda plan: receipt.ReceiptBrowser.upload(browser, plan)
         browser.preflight_upload.side_effect=ReceiptStopped("上传控件不匹配")
         with redirect_stdout(StringIO()),self.assertRaisesRegex(ReceiptStopped,"上传控件"):
             receipt.run_receipt(browser,self.path,self.report)
-        browser.upload.assert_not_called()
+        browser.preflight_upload.assert_called_once()
+        browser.upload_images.assert_not_called()
+        browser.checked_form.assert_not_called()
         browser.finish.assert_not_called()
 
     def test_form_reads_supplier_without_product_table(self):
@@ -210,6 +216,7 @@ class ReceiptTests(unittest.TestCase):
         browser.return_to_list.assert_called_once()
 
     def test_unexpected_cli_error_has_location_without_private_message(self):
+        self.path, self.report = synthetic_manifest(self.root, suppliers=(SUPPLIER, SUPPLIER))
         def failed_browser(*_args, **_kwargs):
             raise AttributeError("private-document-url-and-account", name="missing_receipt_option")
         with patch.object(receipt.shared, "load_school_login_url", return_value="https://login.invalid"), \
@@ -223,6 +230,37 @@ class ReceiptTests(unittest.TestCase):
         self.assertRegex(output.getvalue(), r"test_order_receipt\.py 第 \d+ 行")
         self.assertIn("属性 missing_receipt_option", output.getvalue())
         self.assertNotIn("private-document-url-and-account", output.getvalue())
+
+    def test_missing_supplier_stops_execute_before_login(self):
+        with patch.object(receipt.shared, "ask_credentials") as ask, redirect_stdout(StringIO()) as output:
+            self.assertEqual(receipt.main(["--folder", str(self.path), "--execute"]), 2)
+        ask.assert_not_called()
+        self.assertIn("没有供应商信息", output.getvalue())
+
+    def test_standalone_preflight_without_site_packages_or_browser_handles_duplicates(self):
+        path, _ = synthetic_manifest(self.root, second=PRODUCT, suppliers=(SUPPLIER, SUPPLIER))
+        before = path.read_bytes()
+        result = self.local_check(path)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("2 条同名记录", result.stdout)
+        self.assertIn("文件通过 2/2", result.stdout)
+        self.assertIn("验货照片", result.stdout)
+        self.assertEqual(before, path.read_bytes())
+
+    def test_standalone_preflight_reports_missing_supplier_and_corruption(self):
+        self.plan.files[0].path.write_bytes(PNG + b"changed")
+        result = self.local_check(self.path)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("原表行 2", result.stdout)
+        self.assertIn("附件内容与分类清单不一致", result.stdout)
+        self.assertIn("缺供应商 2 条", result.stdout)
+        self.assertIn("文件通过 1/2", result.stdout)
+
+    def local_check(self, path):
+        project = Path(__file__).resolve().parents[1]
+        return subprocess.run([sys.executable, "-S", "-B", "receipt_materials.py", "--folder", str(path.parent)],
+                              cwd=project, capture_output=True, encoding="utf-8", timeout=10,
+                              env={**os.environ, "PYTHONUTF8": "1"})
 
     def test_cli_preflight_accepts_folder_and_does_not_start_browser(self):
         with patch.object(receipt.shared, "init_driver") as launch, redirect_stdout(StringIO()):

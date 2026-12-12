@@ -22,6 +22,21 @@ class BatchTests(unittest.TestCase):
         temp=TemporaryDirectory();self.addCleanup(temp.cleanup)
         self.path,self.report=synthetic_manifest(temp.name,suppliers=(SUPPLIER,SUPPLIER))
 
+    def test_unknown_name_or_blank_supplier_cannot_match(self):
+        self.report['records'][0]['supplier'] = ''
+        self.assertIsNone(match_batch_plan(self.path, self.report, '', [PRODUCT])[0])
+        self.report['records'][1]['product'] = '未识别商品'
+        self.assertIsNone(match_batch_plan(self.path, self.report, SUPPLIER, ['未识别商品'])[0])
+
+    def test_all_used_stops_before_scanning_unrelated_bills(self):
+        browser = Mock()
+        browser.inspect_details.return_value = SUPPLIER, (PRODUCT, OTHER)
+        browser.next_entry.side_effect = [entry(1), AssertionError('批次已全部处理，不应再扫描')]
+        with redirect_stdout(StringIO()):
+            self.assertEqual(receipt.run_receipt(browser, self.path, self.report), 1)
+        browser.return_to_list.assert_called_once()
+        browser.finish.assert_called_once()
+
     def test_only_current_bill_products_are_selected(self):
         plan,indices,reason=match_batch_plan(self.path,self.report,SUPPLIER,[OTHER])
         self.assertEqual(indices,(1,))

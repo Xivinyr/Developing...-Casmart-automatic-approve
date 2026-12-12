@@ -21,7 +21,7 @@ from attachments.suppliers import enrich_manifest
 from receipt_uploads import READ_CASMART_IMAGE_FORM, image_gallery, image_receipts_match
 from receipt_workflow import READ_WORKFLOW
 from receipt_batch import READ_ENTRY, READ_DETAIL_TABLES, READ_RECEIPT_SCOPE, match_batch_plan
-from receipt_materials import (REQUIRED, ReceiptStopped, accepts_file, build_plan,
+from receipt_materials import (REQUIRED, ReceiptStopped, accepts_file, check_materials,
                               catalog, load_manifest, record_supplier)
 
 
@@ -143,6 +143,37 @@ class ReceiptPage(Page):
     scope: tuple = ()
 
 
+def receipt_entries(browser, visited=None):
+    """预览和执行共享翻页边界。仅在调用方继续取条目时翻页。"""
+    browser.guard()
+    browser.require_no_dialog()
+    page = browser.first_page()
+    seen, empty_pages = set(), 0
+    for number in range(1, MAX_SCAN_PAGES + 1):
+        key = ("marker", page.marker) if page.marker else ("content", page.content)
+        if key in seen:
+            raise ReceiptStopped("签收分页内容重复，无法确认完整范围。")
+        seen.add(key)
+        if visited is not None and len(set(page.content)) != len(page.rows):
+            raise ReceiptStopped("有无法区分的重复签收入口，请先核对列表。")
+        for position, (order, _button) in enumerate(page.rows, 1):
+            if visited is not None:
+                if order.fingerprint in visited:
+                    continue
+                print(f"第 {number} 页发现待核对的签收条目，先处理当前页。", flush=True)
+            yield replace(order, page=number, position=position)
+        # 已检查过的入口仍算非空页，避免漏掉后页。
+        empty_pages = 0 if page.rows else empty_pages + 1
+        if empty_pages >= 2:
+            return
+        page = browser.move("next", page)
+        if page is None:
+            return
+        if visited is not None:
+            print(f"第 {number} 页已检查完，继续检查下一页。", flush=True)
+    raise ReceiptStopped("超过扫描页数，未确认全部签收入口。")
+
+
 class ReceiptBrowser(OrderListBrowser):
     """直接定位签收入口，进入表单后读取供应商。"""
     row_labels = ROW_LABELS
@@ -229,55 +260,12 @@ class ReceiptBrowser(OrderListBrowser):
         return self.wait(stable, "签收入口或分页未稳定，请核对页面加载状态。")
 
     def scan(self):
-        """支持翻页；无签收入口时再查一页，连续两页为空即结束。"""
-        self.guard()
-        self.require_no_dialog()
-        page = self.first_page()
-        rows, seen, empty_pages = [], set(), 0
-        for number in range(1, MAX_SCAN_PAGES + 1):
-            key = ("marker", page.marker) if page.marker else ("content", page.content)
-            if key in seen:
-                raise ReceiptStopped("签收分页内容重复，无法确认完整范围。")
-            seen.add(key)
-            rows.extend(replace(order, page=number, position=position)
-                        for position, (order, _button) in enumerate(page.rows, 1))
-            empty_pages = 0 if page.rows else empty_pages + 1
-            if empty_pages >= 2:
-                return tuple(rows)
-            next_page = self.move("next", page)
-            if next_page is None:
-                return tuple(rows)
-            page = next_page
-        raise ReceiptStopped("超过扫描页数，未确认全部签收入口。")
+        """只读预览遍历范围内所有入口。"""
+        return tuple(receipt_entries(self))
 
     def next_entry(self, visited):
-        """发现当前页首个未核对入口就返回，只有本页检查完才访问下一页。"""
-        self.guard()
-        self.require_no_dialog()
-        page = self.first_page()
-        seen, empty_pages = set(), 0
-        for number in range(1, MAX_SCAN_PAGES + 1):
-            key = ("marker", page.marker) if page.marker else ("content", page.content)
-            if key in seen:
-                raise ReceiptStopped("签收分页内容重复，无法确认完整范围。")
-            seen.add(key)
-            fingerprints = [order.fingerprint for order, _button in page.rows]
-            if len(set(fingerprints)) != len(fingerprints):
-                raise ReceiptStopped("有无法区分的重复签收入口，请先核对列表。")
-            for position, (order, _button) in enumerate(page.rows, 1):
-                if order.fingerprint not in visited:
-                    print(f"第 {number} 页发现待核对的签收条目，先处理当前页。", flush=True)
-                    return replace(order, page=number, position=position)
-            empty_pages = 0 if page.rows else empty_pages + 1
-            if empty_pages >= 2:
-                return None
-            # 有入口但已逐一跳过/签收的页面也须继续查后页，不重新打开旧入口。
-            next_page = self.move("next", page)
-            if next_page is None:
-                return None
-            print(f"第 {number} 页已检查完，继续检查下一页。", flush=True)
-            page = next_page
-        raise ReceiptStopped("超过扫描页数，未确认其余签收入口。")
+        """执行时只取第一个未检查入口，不提前翻页。"""
+        return next(receipt_entries(self, visited), None)
 
     def first_entry(self):
         return self.next_entry(set())
@@ -313,8 +301,11 @@ class ReceiptBrowser(OrderListBrowser):
         self.enter(path)
         details = self.driver.execute_script(READ_DETAIL_TABLES, form["root"],
             sorted(PRODUCT_COLUMNS | {"商品信息"}), sorted(suppliers))
-        if not form["suppliers"]:
-            form["suppliers"] = details["suppliers"]
+        # 表单抬头与商品表同时列出供应商时，两处必须一致。
+        if details["suppliers"]:
+            # 此时表格中的“供应商”表头后可能是另一列标题，只接受有冒号的文本字段。
+            fields = labelled_names(form["text"], suppliers, require_colon=True)
+            form["suppliers"] = [*form["suppliers"], *fields, *details["suppliers"]]
         form["supplier_name"] = form_supplier(form, suppliers)
         form["products"] = tuple(map(product_key, details["products"]))
         if not form["supplier_name"]:
@@ -628,8 +619,8 @@ def run_receipt(browser, manifest, report):
             warnings = plan.products[0].warnings
             if warnings:
                 print(f"分类批次有 {warnings} 条格式警告，请查阅原清单。")
-            browser.preflight_upload(plan)
-            print(f"本次上传 {len(plan.files)} 个文件，单据及控件已核对；同类同内容文件合并上传。")
+            # upload 内部先做整单预检，实际发送每组或每张图片前仍重新核对。
+            print(f"本次需上传 {len(plan.files)} 个文件，正在核对单据及控件。")
             browser.upload(plan)
             print(f"页面已确认 {len(plan.files)} 个文件上传成功，继续自动签收。")
             workflow = browser.finish(plan)
@@ -639,6 +630,9 @@ def run_receipt(browser, manifest, report):
             print(f"供应商「{plan.supplier}」{result}，已看到网页成功提示。")
         print("正在返回列表，继续检查其余待签收条目……", flush=True)
         browser.return_to_list()
+        if len(used) == len(report["records"]):
+            print(f"批次材料已全部使用，签收成功 {completed} 单，跳过 {skipped} 单。")
+            return completed
 
 
 def main(argv=None):
@@ -665,23 +659,15 @@ def main(argv=None):
             except (OSError, ValueError) as exc:
                 raise ReceiptStopped(f"补齐清单供应商失败。{exc}") from exc
             print(f"已将 {count} 条供应商信息写入清单，补齐前版本保存在同目录。")
+        if not (args.check_list or args.execute):
+            return check_materials(manifest, report, require_supplier=False)
         missing_suppliers = sum(not record_supplier(record) for record in report["records"])
         if missing_suppliers:
             print(f"另有 {missing_suppliers} 条商品尚未确认供应商，请核对原采购表。")
-        groups = catalog(report)
-        if not groups:
+        if not catalog(report):
             raise ReceiptStopped("分类批次没有可按名称匹配的商品。")
-        if not (args.check_list or args.execute):
-            checked = 0
-            for name, records in groups.items():
-                for supplier in sorted({record_supplier(record) for record in records}):
-                    try:
-                        show_plan(build_plan(manifest, report, name, groups, supplier=supplier))
-                        checked += 1
-                    except ReceiptStopped as exc:
-                        print(f"[跳过] {name} {supplier}：{exc}")
-            print(f"本地预检完成，共 {checked} 个商品的材料通过。")
-            return 0 if checked else 2
+        if args.execute and missing_suppliers == len(report["records"]):
+            raise ReceiptStopped("本批次没有供应商信息，请先补齐供应商或按新列设置重新下载。")
 
         start = shared.TARGET_URL if args.via_casmart else shared.load_school_login_url()
         accounts = shared.ask_credentials(login_only=True, direct=not args.via_casmart)

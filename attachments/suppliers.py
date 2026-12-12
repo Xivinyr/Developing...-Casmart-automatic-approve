@@ -5,9 +5,8 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from unicodedata import normalize
 
-from .core import DEFAULT, PRODUCT_HEADERS, column, header_label, product, supplier_column
+from .core import DEFAULT, PRODUCT_HEADERS, column, header_label, product, product_key, supplier_column
 from .xlsx import read_xlsx
 
 
@@ -24,7 +23,7 @@ def with_suppliers(report, sheets):
         invoice_col = next(column(letter) for letter, label in DEFAULT["columns"].items() if label == "发票")
         end = max((row for row, _col in sheet.cells), default=1)
         for row in range(DEFAULT["start_row"], end + 1):
-            supplier = " ".join(normalize("NFC", sheet.cell(row, vendor_col).text).split())
+            supplier = product_key(sheet.cell(row, vendor_col).text)
             if not supplier:
                 continue
             names = {sheet.cell(row, product_cols[0]).text} if product_cols else set()
@@ -32,7 +31,7 @@ def with_suppliers(report, sheets):
             if invoice.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".webp")):
                 names.add(product(invoice))
             for name in names:
-                key = " ".join(normalize("NFC", name).split())
+                key = product_key(name)
                 if key and key != "未识别商品":
                     aliases.setdefault(key, set()).add(supplier)
 
@@ -41,7 +40,7 @@ def with_suppliers(report, sheets):
     updated = deepcopy(report)
     matched = 0
     for record in updated["records"]:
-        key = " ".join(normalize("NFC", record.get("product", "")).split())
+        key = product_key(record.get("product", ""))
         suppliers = aliases.get(key, set())
         existing = record.get("supplier", "")
         if len(suppliers) > 1:

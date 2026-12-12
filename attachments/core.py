@@ -1,6 +1,7 @@
 """统一单元格模型、记录隔离和分类保存（仅使用标准库）。"""
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter
 import hashlib
 import json
@@ -8,6 +9,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from unicodedata import normalize
 
 from .invoices import index_invoices, invoice_key, read_invoice
 
@@ -44,9 +46,13 @@ class Sheet:
     def cell(self, row, col):
         # 合并单元格共享文字及附件，但不按相同商品名合并不同记录。
         origin = self.origin(row, col)
-        first = self.cells.get(origin, Cell())
-        own = self.cells.get((row, col), Cell())
-        return Cell(own.text or first.text, own.assets if own.assets else first.assets)
+        own = self.cells.get((row, col))
+        if origin == (row, col):
+            return own or Cell()
+        first = self.cells.get(origin)
+        if not own or not first:
+            return own or first or Cell()
+        return Cell(own.text or first.text, own.assets or first.assets)
 
 
 def column(value):
@@ -72,6 +78,11 @@ def safe(value):
     if re.fullmatch(r'(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])', value):
         value = '_' + value
     return value or '未命名'
+
+
+def product_key(value):
+    """完整名称匹配，统一网页显示空白及等价 Unicode 字符。"""
+    return " ".join(normalize("NFC", value).split())
 
 
 def product(text):
@@ -176,44 +187,77 @@ def _save_file(data, label, root, folder, record, seen):
     return True
 
 
+class _IndexedSheet(Sheet):
+    """分类时按所需列索引合并区间，不把跨度很大的空白合并格展开。"""
+
+    def __init__(self, sheet, columns):
+        super().__init__(sheet.name, sheet.cells, sheet.merges, sheet.warnings)
+        self.spans = {col: [] for col in columns}
+        for top, left, bottom, right in sorted(sheet.merges):
+            for col, spans in self.spans.items():
+                if left <= col <= right:
+                    if spans and top <= spans[-1][1]:
+                        raise AttachmentInputError("读取列有重叠的合并单元格，请核对原表。")
+                    spans.append((top, bottom, left))
+
+    def origin(self, row, col):
+        spans = self.spans[col]
+        index = bisect_right(spans, (row + 1,)) - 1
+        if index >= 0:
+            top, bottom, left = spans[index]
+            if row <= bottom:
+                return top, left
+        return row, col
+
+
+def _prepare_sheet(sheet, config, pc, rc):
+    cols = attachment_columns(sheet, config)
+    supplier = supplier_column(sheet, config)
+    invoice = next((c for c, label in cols.items() if label == '发票'), None)
+    anchor = rc or pc or invoice
+    active = set(cols) | {c for c in (pc, rc) if c}
+    sheet = _IndexedSheet(sheet, active | ({supplier} if supplier else set()))
+    start, end = config['start_row'], config['end_row'] or 1048576
+
+    # 只遍历真正有文字或附件的行。尾部格式、备注列和供应商列本身不生成记录。
+    rows = {r for (r, c), cell in sheet.cells.items()
+            if c in active and start <= r <= end and (cell.text or cell.assets)}
+    for top, left, bottom, right in sheet.merges:
+        first = sheet.cells.get((top, left))
+        if first and (first.text or first.assets) and any(left <= col <= right for col in active):
+            rows.update(range(max(start, top), min(end, bottom) + 1))
+
+    groups = {}
+    for row in sorted(rows):
+        if pc and not sheet.cell(row, pc).text.strip():
+            for col in cols:
+                cell = sheet.cell(row, col)
+                if cell.text.strip() or cell.assets:
+                    raise AttachmentInputError(f'第 {row} 行有附件但缺少商品名称，请补齐后重新下载；不会使用发票文件名代替。')
+        # 仅显式记录列或商品/发票列的纵向合并作为记录归属证据。
+        origin = sheet.origin(row, anchor)[0] if anchor else row
+        groups.setdefault(origin, []).append(row)
+    return sheet, cols, supplier, invoice, groups
+
+
 def classify(sheets, output, config=None, fetch=None, invoice_dir=None):
     config = DEFAULT | (config or {})
-    # 指定商品名称列后绝不退回发票名；在写文件前检查，补票/XLSX 也执行同一规则。
-    if config['product_column']:
-        product_col = column(config['product_column'])
-        for sheet in sheets:
-            cols = attachment_columns(sheet, config)
-            end = config['end_row'] or max([r for r, c in sheet.cells] + [m[2] for m in sheet.merges] + [1])
-            for row in range(config['start_row'], end + 1):
-                if (any(sheet.cell(row, c).text.strip() or sheet.cell(row, c).assets for c in cols)
-                        and not sheet.cell(row, product_col).text.strip()):
-                    raise AttachmentInputError('有附件的记录缺少商品名称，请补齐商品名称列后重新下载；不会使用发票文件名代替。')
+    pc = column(config['product_column']) if config['product_column'] else None
+    rc = column(config['record_column']) if config['record_column'] else None
+    # 先核对全部工作表，出错时不创建半成品批次。每张表只分组一次。
+    prepared = [_prepare_sheet(sheet, config, pc, rc) for sheet in sheets]
     # 每次独立目录 + 排他创建文件，任何重跑均不覆盖上次结果。
     root = Path(output) / ('run-' + time.strftime('%Y%m%d-%H%M%S') + '-' + __import__('uuid').uuid4().hex[:8])
     root.mkdir(parents=True, exist_ok=False)
     report = {'records': [], 'errors': [], 'warnings': [], 'saved': 0, 'duplicates': 0}
     invoice_references = Counter()
     invoice_candidates = []
-    for si, sheet in enumerate(sheets, 1):
+    for si, (sheet, cols, supplier_col, invoice, groups) in enumerate(prepared, 1):
         report['warnings'].extend(sheet.warnings)
-        cols = attachment_columns(sheet, config)
         ambiguous = set()
-        for r1,c1,r2,c2 in cross_category_merges(sheet, cols):
-            ambiguous.update((r,c) for r in range(r1,r2+1) for c in cols if c1 <= c <= c2)
+        for r1, c1, _r2, _c2 in cross_category_merges(sheet, cols):
+            ambiguous.add((r1, c1))
             report['warnings'].append(f'ambiguous_cross_category_merge:sheet{si}:row{r1}')
-        pc = column(config['product_column']) if config['product_column'] else None
-        rc = column(config['record_column']) if config['record_column'] else None
-        supplier_col = supplier_column(sheet, config)
-        invoice = next((c for c,v in cols.items() if v == '发票'), None)
-        end = config['end_row'] or max([r for r,c in sheet.cells] + [m[2] for m in sheet.merges] + [1])
-        groups = {}
-        for row in range(config['start_row'], end + 1):
-            if not any(sheet.cell(row,c).text or sheet.cell(row,c).assets for c in set(cols) | {x for x in (pc,rc) if x}): continue
-            # 仅显式记录列或商品/发票列的纵向合并作为记录归属证据。
-            anchor = rc or pc or invoice
-            origin = sheet.origin(row, anchor)[0] if anchor else row
-            key = origin
-            groups.setdefault(key, []).append(row)
         for origin, rows in groups.items():
             name = sheet.cell(rows[0],pc).text if pc else product(sheet.cell(rows[0],invoice).text if invoice else '')
             folder = root / f'{si:02d}-{safe(sheet.name)}' / f'row-{origin:06d}-{safe(name)}'
@@ -234,7 +278,7 @@ def classify(sheets, output, config=None, fetch=None, invoice_dir=None):
                     report["warnings"].append(f"supplier_conflict:sheet{si}:row{origin}")
             for row in rows:
                 for col, label in cols.items():
-                    if (row,col) in ambiguous: continue
+                    if ambiguous and sheet.origin(row, col) in ambiguous: continue
                     cell = sheet.cell(row,col)
                     if cell.assets:
                         explicit_sources.add(label)

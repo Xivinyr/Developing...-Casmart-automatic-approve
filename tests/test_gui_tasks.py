@@ -169,6 +169,17 @@ class GuiTests(unittest.TestCase):
         self.menu.finish_task(1, "合成任务", False)
         self.assertIn("已中止", self.menu.status.get())
 
+    def test_local_check_button_uses_no_browser_or_execution_flag(self):
+        buttons = {b.cget("text"): b for b in self.menu.buttons}
+        with patch.object(main.filedialog, "askdirectory", return_value="C:/合成批次"), \
+             patch.object(main, "resolve_selenium_python") as probe, patch.object(self.menu, "start") as start:
+            buttons["材料预检"].invoke()
+        probe.assert_not_called()
+        self.assertEqual(start.call_args.args[0], [str(main.console_python()),
+                         str(PROJECT / "receipt_materials.py"), "--folder", "C:/合成批次"])
+        self.menu.finish_task(2, "材料预检", True)
+        self.assertIn("原表行号", self.menu.status.get())
+
     def test_receipt_folder_is_selected_in_main_window(self):
         with patch.object(main.filedialog, "askdirectory", return_value="C:/合成批次"), \
              patch.object(main, "resolve_selenium_python", return_value=sys.executable), \

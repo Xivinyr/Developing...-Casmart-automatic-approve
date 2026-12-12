@@ -107,7 +107,7 @@ def fragment(raw):
 
 
 class TableParser(HTMLParser):
-    def __init__(self, start_row=2, start_col=20, expected_end=None, *, single_table=False, max_cells=None):
+    def __init__(self, start_row=2, start_col=20, expected_end=None, *, single_table=False, max_cells=None, selection=None):
         super().__init__(convert_charrefs=True)
         self.sheet = Sheet('clipboard')
         self.row = start_row-1
@@ -120,6 +120,9 @@ class TableParser(HTMLParser):
         self.tables = 0
         self.single_table = single_table
         self.max_cells = max_cells
+        self.cell_count = 0
+        self.selection = selection
+        self.keep_assets = True
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -140,16 +143,33 @@ class TableParser(HTMLParser):
                 raise ClipboardInputError('clipboard_invalid_span') from None
             if not 1 <= rs <= 10000 or not 1 <= cs <= 16384:
                 raise ClipboardInputError('clipboard_invalid_span')
-            if self.max_cells and len(self.sheet.cells) + len(self.occupied) + rs * cs > self.max_cells:
+            # 限制按原表面积计算，跳过的列也计入总数。
+            self.cell_count += rs * cs
+            if self.max_cells and self.cell_count > self.max_cells:
                 raise ClipboardInputError('clipboard_selection_too_large')
+            if self.selection and cs > 1 and any((self.row, c) in self.occupied
+                                                  for c in range(self.col, self.col + cs)):
+                raise ClipboardInputError('clipboard_range_mismatch')
             if self.expected_end:
                 last_row, last_col = self.expected_end
                 if (self.row < self.start_row or self.row + rs - 1 > last_row or self.col + cs - 1 > last_col
                         or any((r,c) in self.occupied
                                for r in range(self.row, self.row + rs) for c in range(self.col, self.col + cs))):
                     raise ClipboardInputError('clipboard_range_mismatch')
-            self.current = Cell()
-            self.sheet.cells[self.row,self.col] = self.current
+            self.current = None
+            if self.selection:
+                # 所有格都参与定位，但无关列、表头和范围外的数据不进入中间文件。
+                first, last, wanted, attachments = self.selection
+                in_range = first <= self.row and (not last or self.row <= last)
+                if self.row == 1 and (self.col == 1 or self.col in wanted):
+                    self.sheet.cells[self.row, self.col] = Cell()  # 只留表头坐标
+                if in_range and self.col in wanted:
+                    self.current = Cell()
+                    self.keep_assets = self.col in attachments
+            else:
+                self.current = Cell()
+            if self.current is not None:
+                self.sheet.cells[self.row, self.col] = self.current
             if rs > 1 or cs > 1:
                 self.sheet.merges.append((self.row,self.col,self.row+rs-1,self.col+cs-1))
                 for r in range(self.row,self.row+rs):
@@ -157,7 +177,7 @@ class TableParser(HTMLParser):
             self.col += cs
         elif self.current is not None:
             url = attrs.get('src') if tag == 'img' else attrs.get('href') if tag == 'a' else None
-            if url:
+            if url and self.keep_assets:
                 data = None
                 if url.startswith('data:'):
                     head, sep, body = url.partition(',')
@@ -167,7 +187,8 @@ class TableParser(HTMLParser):
                         data = base64.b64decode(body, validate=True)
                     except ValueError:
                         raise ClipboardInputError('clipboard_invalid_attachment') from None
-                self.current.assets.append(Asset(url,data))
+                # 内嵌图片保留一份内容即可，不再同时存储完整 data URL 与 Base64。
+                self.current.assets.append(Asset(url if data is None else "inline", data))
             if tag == 'br': self.current.text += '\n'
 
     def handle_endtag(self, tag):
@@ -178,13 +199,13 @@ class TableParser(HTMLParser):
 
 
 def read_html(raw, start_row=2, start_col=20, *, expected_end=None, trim_trailing_empty=False,
-              single_table=False, max_cells=None):
+              single_table=False, max_cells=None, selection=None):
     if expected_end:
         rows = expected_end[0] - start_row + 1
         cols = expected_end[1] - start_col + 1
         if min(start_row, start_col, rows, cols) < 1 or rows * cols > 65536:
             raise ClipboardInputError('clipboard_range_mismatch')
-    parser = TableParser(start_row, start_col, expected_end, single_table=single_table, max_cells=max_cells)
+    parser = TableParser(start_row, start_col, expected_end, single_table=single_table, max_cells=max_cells, selection=selection)
     try:
         parser.feed(fragment(raw))
     except AssertionError:
@@ -229,13 +250,15 @@ def read_manual_html(raw, start_row=2, config=None):
 
 
 def read_whole_sheet_html(raw, config=None):
-    """整表复制从 A1 定位，额外列和表头可保留；不再按复制宽度猜左起列。"""
+    """整表复制从 A1 定位，只保留配置列的有效数据与校验所需的坐标。"""
     config = DEFAULT | (config or {})
     if not config["product_column"] or not config["supplier_column"]:
         raise ClipboardInputError("whole_sheet_columns_required")
-    columns = [column(config["product_column"]), column(config["supplier_column"]),
-               *(column(label) for label in config["columns"])]
-    sheets = read_html(raw, 1, 1, trim_trailing_empty=True, single_table=True, max_cells=1000000)
+    attachments = {column(label) for label in config["columns"]}
+    columns = attachments | {column(config["product_column"]), column(config["supplier_column"])}
+    selection = config["start_row"], config["end_row"], columns, attachments
+    sheets = read_html(raw, 1, 1, trim_trailing_empty=True, single_table=True, max_cells=1000000,
+                       selection=selection)
     sheet, = sheets
     width = max([col for row, col in sheet.cells] + [merge[3] for merge in sheet.merges])
     if min(columns) < 1 or width < max(columns):

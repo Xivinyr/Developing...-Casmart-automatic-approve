@@ -201,7 +201,8 @@ class TaskMenu:
         approval = ttk.LabelFrame(tasks, text="Casmart 采购单据", padding=(10, 6))
         approval.grid(sticky="ew")
         self.add_task(approval, "自动送审", "完成学校认证后，按原流程送审线下采购单据。", self.submit)
-        self.add_task(approval, "采购单据签收", "核对本批次商品，自动上传并连续签收。", self.receive_order)
+        self.add_task(approval, "采购单据签收", "自动上传并连续签收。可先离线检查材料。", self.receive_order,
+                      settings=lambda: self.receive_order(check_only=True), settings_label="材料预检")
         self.add_task(approval, "自动删除", "预览筛选范围，逐条处理有可用删除按钮的单据。", self.delete_orders)
         self.add_task(approval, "仅验证登录", "登录并进入单据列表，适合检查学校认证。", self.login_only)
 
@@ -270,12 +271,18 @@ class TaskMenu:
     def login_only(self):
         self.start_casmart("songshen.py", "仅验证登录", "--login-only")
 
-    def receive_order(self):
+    def receive_order(self, *, check_only=False):
         if self.process is not None:
             return
         source = filedialog.askdirectory(parent=self.root, title="选择包含 manifest.json 的分类批次文件夹",
                                          initialdir=OUTPUTS if OUTPUTS.is_dir() else PROJECT)
-        if source:
+        if not source:
+            return
+        if check_only:
+            # 本地预检只调用标准库脚本，既不探测 Selenium，也不进入登录和业务流程。
+            self.start([str(console_python()), str(PROJECT / "receipt_materials.py"), "--folder", source],
+                       "材料预检", attachment=True)
+        else:
             self.start_casmart("order_receipt.py", "采购单据签收", "--folder", source, "--execute")
 
     def delete_orders(self):
@@ -307,7 +314,7 @@ class TaskMenu:
             return
         self.start(
             [str(console_python()), "-m", "attachments", "xlsx", str(source), "--config", str(config),
-             "--output", str(OUTPUTS)],
+             "--output", str(OUTPUTS), "--human"],
             "本地 XLSX 附件分类", attachment=True,
         )
 
@@ -437,14 +444,20 @@ class TaskMenu:
 
     def check_result(self, label, attachment):
         # 只在 Tk 主线程更新控件；限制每轮处理量，日志较多时窗口仍能响应。
+        lines = []
         for _ in range(150):
             try:
                 kind, value = self.process.messages.get_nowait()
             except Empty:
                 break
             if kind == "log":
-                self.append_log(value)
-            elif kind == "request" and not self.stopping:
+                lines.append(value)
+                continue
+            # 连续日志合并刷新，交互和退出前先显示已有内容，保持事件顺序。
+            if lines:
+                self.append_log("".join(lines))
+                lines.clear()
+            if kind == "request" and not self.stopping:
                 self.show_request(value)
             elif kind == "stop_error":
                 self.stopping = self.close_when_done = False
@@ -454,6 +467,8 @@ class TaskMenu:
             elif kind == "exit":
                 self.finish_task(value, label, attachment)
                 return
+        if lines:
+            self.append_log("".join(lines))
         self.root.after(100, self.check_result, label, attachment)
 
     def finish_task(self, result, label, attachment):
@@ -465,6 +480,9 @@ class TaskMenu:
             button.state(["!disabled"])
         if self.stopping:
             self.status.set(f"{label}已中止。请核对网页状态和已产生的结果后再运行。")
+        elif label == "材料预检" and result in (0, 2):
+            self.status.set("材料预检发现问题，请查看日志中的原表行号和原因。" if result else
+                            "本地材料及供应商检查通过。网页支持的文件类型和数量仍需在签收时核对。")
         elif attachment and result == 2:
             self.status.set(f"{label}有缺项或错误。若已生成结果，请查看输出目录里的清单。")
         elif result != 0:

@@ -1,7 +1,6 @@
 """采购列表的只读扫描、翻页与行内按钮定位。"""
 from dataclasses import dataclass, replace
 from pathlib import Path
-from unicodedata import normalize
 from urllib.parse import urlsplit
 
 from selenium.common.exceptions import NoAlertPresentException, StaleElementReferenceException, TimeoutException
@@ -9,7 +8,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
 import songshen as shared
-from attachments.core import PRODUCT_HEADERS as PRODUCT_COLUMNS, SUPPLIER_HEADERS
+from attachments.core import PRODUCT_HEADERS as PRODUCT_COLUMNS, SUPPLIER_HEADERS, product_key
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -18,11 +17,6 @@ IGNORED_COLUMNS = {"序号", "行号", "#", "单据编号", "单据号", "订单
                    "采购单据编号", "线下单据编号", "线下采购单据编号"}
 EMPTY_LABELS = {"暂无数据", "暂无相关数据", "无数据", "暂无记录"}
 MAX_SCAN_PAGES = 200
-
-
-def product_key(value):
-    """完整名称匹配，统一网页显示空白及等价 Unicode 字符。"""
-    return " ".join(normalize("NFC", value).split())
 
 
 class OrderListStopped(RuntimeError):

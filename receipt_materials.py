@@ -1,12 +1,12 @@
 """按商品名和分类文件夹核对签收材料。"""
+from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
 
-from attachments.core import DEFAULT, extension, safe
-from order_list import product_key
+from attachments.core import DEFAULT, extension, product_key, safe
 
 
 REQUIRED = tuple(DEFAULT["required"])
@@ -119,13 +119,18 @@ def manifest_file(root, item, sheet, folder_name):
     return attachment, folder
 
 
+def record_product(record):
+    name = record.get("product")
+    key = product_key(name) if isinstance(name, str) else ""
+    return key if key != "未识别商品" else ""
+
+
 def catalog(report):
     """同名记录即使附件尚未补齐，也参与重名判断。"""
     groups = {}
     for record in report["records"]:
-        name = record.get("product")
-        key = product_key(name) if isinstance(name, str) else ""
-        if key and key != "未识别商品":
+        key = record_product(record)
+        if key:
             groups.setdefault(key, []).append(record)
     return groups
 
@@ -153,17 +158,20 @@ def build_plan(manifest, report, product, groups=None, *, supplier=None):
 
 def build_record_plan(manifest, report, record):
     """按清单中的一条商品记录核对目录和材料，保留同供应商的同名条目。"""
+    if not record_product(record):
+        raise ReceiptStopped("商品名称缺失或未识别，请核对商品名称列。")
     if record.get("supplier_conflict"):
         raise ReceiptStopped("分类记录跨多个供应商，无法确认附件归属。")
     sheet, row = record.get("sheet_index"), record.get("row")
     rows, name, entries = record.get("rows"), record["product"], record.get("files")
     if type(sheet) is not int or sheet < 1 or type(row) is not int or row < 1:
         raise ReceiptStopped("商品文件夹缺少有效的分类来源。")
-    if (not isinstance(rows, list) or not rows or not all(type(r) is int and r > 0 for r in rows)
-            or not isinstance(entries, list) or not entries):
-        raise ReceiptStopped("分类记录不完整，无法核对签收附件。")
     if record.get("missing"):
-        raise ReceiptStopped("该记录有缺失附件，请先在附件分类任务补齐后选择新的清单。")
+        missing = "、".join(label for label in REQUIRED if label in record["missing"]) if isinstance(record["missing"], list) else ""
+        raise ReceiptStopped(f"该记录有缺失附件（{missing or '请查看清单'}），请补齐后选择新的清单。")
+    if (not isinstance(rows, list) or not rows or not all(type(r) is int and r > 0 for r in rows)
+            or not isinstance(entries, list) or not entries or not all(isinstance(item, dict) for item in entries)):
+        raise ReceiptStopped("分类记录不完整，无法核对签收附件。")
     if any(isinstance(error, dict) and error.get("sheet_index") == sheet
            and error.get("row") in {*rows, row} for error in report.get("errors", [])):
         raise ReceiptStopped("该记录有附件下载或分类错误，请先处理错误。")
@@ -217,3 +225,47 @@ def accepts_file(accept, attachment):
     suffix = attachment.path.suffix.lower()
     mime = MIME[suffix]
     return not types or bool(types.intersection({suffix, mime, mime.split("/")[0] + "/*", "*/*"}))
+
+
+def check_materials(manifest, report, *, require_supplier=True):
+    """离线逐条校验。同名商品不能相互替代，签收时还要按整单核对出现次数。"""
+    records = report["records"]
+    counts = Counter((record_supplier(r), record_product(r)) for r in records)
+    passed = missing_suppliers = image_warnings = 0
+    for index, record in enumerate(records, 1):
+        supplier, product = record_supplier(record), record_product(record)
+        label = f"第 {index} 条（工作表 {record.get('sheet_index', '?')}，原表行 {record.get('row', '?')}）"
+        if not supplier:
+            missing_suppliers += 1
+            print(f"[待补] {label} 缺少供应商，无法自动匹配。")
+        try:
+            plan = build_record_plan(manifest, report, record)
+        except ReceiptStopped as exc:
+            print(f"[未通过] {label} {product}：{exc}")
+            continue
+        passed += 1
+        print(f"[文件通过] {label} {supplier} {product}，共 {len(plan.files)} 个附件。")
+        if supplier and counts[supplier, product] > 1:
+            print(f"  同供应商有 {counts[supplier, product]} 条同名记录，需与网页同一单据中的数量一致。")
+        if any(f.path.suffix.lower() not in (".png", ".jpg") or f.size > 10 * 1024 * 1024 for f in plan.files):
+            image_warnings += 1
+            print("  若网页仅接受验货照片，需核对格式和大小（PNG/JPG，每张最多 10 MiB）。")
+    print(f"本地预检完成，文件通过 {passed}/{len(records)} 条，缺供应商 {missing_suppliers} 条，"
+          f"需核对验货照片格式或大小 {image_warnings} 条。未登录、未上传。")
+    if report.get("warnings"):
+        print(f"另有 {len(report['warnings'])} 项分类提示，请查看原清单。")
+    # 保留旧命令行按文件检查的退出码。桌面预检还要求每条材料都有供应商。
+    if not require_supplier:
+        return 0 if passed else 2
+    return 0 if passed == len(records) and not missing_suppliers else 2
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="只读检查本地采购签收材料")
+    parser.add_argument("--folder", required=True, help="分类批次文件夹或 manifest.json")
+    try:
+        raise SystemExit(check_materials(*load_manifest(parser.parse_args().folder)))
+    except ReceiptStopped as exc:
+        print(f"材料预检停止：{exc}")
+        raise SystemExit(2)

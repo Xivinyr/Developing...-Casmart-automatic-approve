@@ -52,29 +52,32 @@ function prepareWholeSheet(sheet, range, startRow, endRow) {
 
   // 整表里可有任意额外列；只保留数据行的商品名、供应商和配置附件，表头与其他资源均不下载。
   const cells = sheet.cells.filter(cell => cell.row >= startRow && cell.row <= lastRow && wanted.has(cell.col));
-  const positions = new Set(), values = new Map();
+  // 坐标只索引一次。合并格指向首格，核对每行时不再遍历全部合并区间。
+  const values = new Map();
+  const key = (row, col) => row * 16384 + col;
   for (const cell of cells) {
-    const key = cell.row + ':' + cell.col;
-    if (positions.has(key)) throw failure('clipboard_range_mismatch');
-    positions.add(key);
-    values.set(key, cell);
+    const position = key(cell.row, cell.col);
+    if (values.has(position)) throw failure('clipboard_range_mismatch');
+    values.set(position, cell);
   }
+  const columns = [...wanted];
   const merges = sheet.merges.filter(([r1, c1, r2, c2]) =>
-    r2 >= startRow && r1 <= lastRow && [...wanted].some(col => c1 <= col && col <= c2));
+    r2 >= startRow && r1 <= lastRow && columns.some(col => c1 <= col && col <= c2));
   for (const [r1, c1, r2, c2] of merges) {
     if (r1 < startRow || c1 !== c2) throw failure('clipboard_metadata_merge');
-    for (let row = r1; row <= Math.min(r2, lastRow); row++) positions.add(row + ':' + c1);
+    const first = values.get(key(r1, c1));
+    if (!first || first.row !== r1) throw failure('clipboard_range_mismatch');
+    for (let row = r1 + 1; row <= Math.min(r2, lastRow); row++) {
+      const position = key(row, c1);
+      if (values.has(position)) throw failure('clipboard_metadata_merge');
+      values.set(position, first);
+    }
   }
-  for (let row = startRow; row <= lastRow; row++) {
-    for (const col of wanted) if (!positions.has(row + ':' + col)) throw failure('clipboard_range_mismatch');
-  }
-  const textAt = (row, col) => {
-    const merge = merges.find(([r1, c1, r2]) => c1 === col && r1 <= row && row <= r2);
-    return values.get((merge?.[0] ?? row) + ':' + col)?.text.trim();
-  };
+  // 所有键均来自选定矩形且已排除重复，数量一致即表示没有漏格。
+  if (values.size !== (lastRow - startRow + 1) * wanted.size) throw failure('clipboard_range_mismatch');
   for (const row of rows) {
-    if (!textAt(row, product)) throw failure('product_missing');
-    if (!textAt(row, supplier)) throw failure('supplier_missing');
+    if (!values.get(key(row, product))?.text.trim()) throw failure('product_missing');
+    if (!values.get(key(row, supplier))?.text.trim()) throw failure('supplier_missing');
   }
   return { ...sheet, merges: merges.map(([r1, c1, r2, c2]) => [r1, c1, Math.min(r2, lastRow), c2]),
     cells: cells.map(cell => attachments.has(cell.col) ? cell : { ...cell, assets: [] }) };
